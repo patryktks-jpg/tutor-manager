@@ -26,7 +26,7 @@ import { getWarsawDateStr } from '../domain/dateUtils';
 import { IDBManager } from '../db/idb';
 import { syncWithGas, testGasConnection, forcePushAllData, pullCleanFromGas as pullCleanFromGasSync, exportReportViaGas, syncLessonToCalendarViaGas, SyncResult } from '../db/sync';
 import { calculateQuarterLimitStatus, LimitStatus } from '../domain/limit';
-import { proposeFifoAllocation } from '../domain/allocation';
+import { proposeFifoAllocation, proposeCreditAllocationForCharge, getChargesBalance } from '../domain/allocation';
 import { buildMonthlyReport, createSnapshotRecord } from '../domain/periods';
 import { buildCompleteAndPayPayload, buildLessonStatusChangePayload } from '../domain/lessonOps';
 
@@ -65,8 +65,9 @@ interface AppContextValue {
 
   // Domain Operations
   completeAndPayLesson: (lessonId: UUID, method?: PaymentMethod) => Promise<void>;
-  markLessonCompleted: (lessonId: UUID) => Promise<void>;
+  markLessonCompleted: (lessonId: UUID) => Promise<{ allocatedFromCredit: number; remainingAmount: number; hasCrossQuarterWarning: boolean } | void>;
   recordLessonPayment: (lessonId: UUID, method?: PaymentMethod) => Promise<void>;
+  applyCreditToOpenCharges: (studentId: UUID) => Promise<{ allocatedTotal: number; hasCrossQuarterWarning: boolean }>;
   updateLessonStatus: (lessonId: UUID, status: Lesson['status'], note?: string) => Promise<void>;
   rescheduleLesson: (lessonId: UUID, newStartIso: string) => Promise<void>;
   createLesson: (lessonData: Partial<Lesson>) => Promise<Lesson>;
@@ -598,10 +599,53 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [lessons, charges, paymentAllocations, incomeEntries, todayStr, assertNotClosedPeriod, getNextIncomeNumber]);
 
   /**
-   * POINT 1 & 2 FIX:
-   * Marking a lesson as 'completed' (from start swipe, calendar, or modal)
-   * GUARANTEES that a Charge and an IncomeEntry (unpaid) are created!
-   * Payment is NOT automatically recorded unless explicitly requested.
+   * Shared helper to derive and persist IncomeEntry for a charge given fresh allocations and payments.
+   */
+  const syncIncomeForCharge = useCallback(async (
+    charge: Charge,
+    allAllocations: PaymentAllocation[],
+    allPayments: Payment[],
+    currentIncomeList: IncomeEntry[],
+    nowIso: string
+  ): Promise<IncomeEntry> => {
+    const lessonDate = charge.accrual_date;
+    const existingIncome = currentIncomeList.find(
+      e => (e.charge_id && e.charge_id === charge.id) ||
+           (charge.lesson_id && e.lesson_id === charge.lesson_id) ||
+           (!e.lesson_id && e.service_date === lessonDate && e.student_id === charge.student_id)
+    );
+    const year = Number(lessonDate.slice(0, 4));
+    const prefix = `${year}/`;
+    const listMax = currentIncomeList
+      .filter(e => e.number.startsWith(prefix))
+      .map(e => parseInt(e.number.split('/')[1], 10))
+      .filter(n => !isNaN(n));
+    const nextFromList = `${year}/${String((listMax.length > 0 ? Math.max(...listMax) : 0) + 1).padStart(3, '0')}`;
+    const formattedNum = existingIncome?.number || nextFromList;
+
+    const derived = deriveIncomeEntry({
+      charge,
+      allocations: allAllocations,
+      payments: allPayments,
+      existingEntry: existingIncome || null,
+      number: formattedNum,
+      nowIso
+    });
+
+    if (existingIncome) {
+      await commitChange('income_entries', 'update', derived);
+      setIncomeEntries(prev => prev.map(e => e.id === existingIncome.id ? derived : e));
+    } else {
+      await commitChange('income_entries', 'insert', derived);
+      setIncomeEntries(prev => [...prev, derived]);
+    }
+    return derived;
+  }, [commitChange]);
+
+  /**
+   * Oznaczenie lekcji jako odbytej (markLessonCompleted):
+   * Tworzy należność (Charge) i automatycznie alokuje dostępną nadpłatę ucznia metodą FIFO (Opcja 1),
+   * bez tworzenia nowego wpisu Payment ani podwójnego przychodu PIT.
    */
   const markLessonCompleted = useCallback(async (lessonId: UUID) => {
     const lesson = lessons.find(l => l.id === lessonId);
@@ -616,15 +660,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const updatedLesson: Lesson = {
       ...lesson,
       status: 'completed',
-      version: lesson.version + 1,
+      version: lesson.status === 'completed' ? lesson.version : lesson.version + 1,
       updated_at: nowIso
     };
     await commitChange('lessons', 'update', updatedLesson);
     setLessons(prev => prev.map(l => l.id === lessonId ? updatedLesson : l));
 
-    // 2. Create Charge if no active (non-storned) lesson charge exists
+    // 2. Load fresh financial data from IndexedDB and create Charge if missing
     const db = await IDBManager.getDB();
     const freshCharges = await IDBManager.getAll<Charge>(db, 'charges');
+    const freshPayments = await IDBManager.getAll<Payment>(db, 'payments');
+    const freshAllocations = await IDBManager.getAll<PaymentAllocation>(db, 'payment_allocations');
+    const freshIncome = await IDBManager.getAll<IncomeEntry>(db, 'income_entries');
+
     const existingCharge = freshCharges.find(
       c => c.lesson_id === lesson.id &&
            c.charge_type === 'lesson' &&
@@ -633,6 +681,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
 
     let charge = existingCharge;
+    let allCharges = freshCharges;
     if (!charge) {
       const newCharge: Charge = {
         id: generateUUID(),
@@ -649,51 +698,65 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       await commitChange('charges', 'insert', newCharge);
       setCharges(prev => [...prev, newCharge]);
       charge = newCharge;
+      allCharges = [...freshCharges, newCharge];
     }
 
     const activeCharge = charge!;
 
-    // 3. Create IncomeEntry as 'unpaid' if not existing (linked via charge_id - A4)
-    const existingIncome = incomeEntries.find(
+    // 3. Propose and apply FIFO credit allocations from student's unallocated prepayments
+    const creditProposal = proposeCreditAllocationForCharge(
+      activeCharge,
+      freshPayments,
+      freshAllocations,
+      allCharges
+    );
+
+    const newCreditAllocs: PaymentAllocation[] = [];
+    for (const item of creditProposal.allocations) {
+      const alloc: PaymentAllocation = {
+        id: generateUUID(),
+        payment_id: item.paymentId,
+        charge_id: activeCharge.id,
+        amount: item.amount,
+        version: 1,
+        created_at: nowIso,
+        updated_at: nowIso
+      };
+      await commitChange('payment_allocations', 'insert', alloc);
+      newCreditAllocs.push(alloc);
+    }
+
+    if (newCreditAllocs.length > 0) {
+      setPaymentAllocations(prev => [...prev, ...newCreditAllocs]);
+    }
+
+    const allAllocations = [...freshAllocations, ...newCreditAllocs];
+
+    // 4. Create or update IncomeEntry strictly from allocations
+    const existingIncome = freshIncome.find(
       e => (e.charge_id && e.charge_id === activeCharge.id) ||
            (e.lesson_id && e.lesson_id === lesson.id) ||
            (!e.lesson_id && e.service_date === lessonDate && e.student_id === lesson.student_id)
     );
-    if (!existingIncome) {
-      const year = Number(lessonDate.slice(0, 4));
-      const formattedNum = getNextIncomeNumber(year);
-
-      const newIncome = deriveIncomeEntry({
-        charge: activeCharge,
-        allocations: [],
-        payments: [],
-        existingEntry: null,
-        number: formattedNum,
-        nowIso
-      });
-      await commitChange('income_entries', 'insert', newIncome);
-      setIncomeEntries(prev => [...prev, newIncome]);
-    } else if (existingIncome.charge_id !== activeCharge.id || existingIncome.amount_due === 0) {
-      const year = Number(lessonDate.slice(0, 4));
-      const formattedNum = existingIncome.number || getNextIncomeNumber(year);
-      const freshAllocations = await IDBManager.getAll<PaymentAllocation>(db, 'payment_allocations');
-      const freshPayments = await IDBManager.getAll<Payment>(db, 'payments');
-      const restoredIncome = deriveIncomeEntry({
-        charge: activeCharge,
-        allocations: freshAllocations,
-        payments: freshPayments,
-        existingEntry: existingIncome,
-        number: formattedNum,
-        nowIso
-      });
-      await commitChange('income_entries', 'update', restoredIncome);
-      setIncomeEntries(prev => prev.map(e => e.id === restoredIncome.id ? restoredIncome : e));
+    if (
+      !existingIncome ||
+      newCreditAllocs.length > 0 ||
+      existingIncome.charge_id !== activeCharge.id ||
+      existingIncome.amount_due === 0
+    ) {
+      await syncIncomeForCharge(activeCharge, allAllocations, freshPayments, freshIncome, nowIso);
     }
-  }, [lessons, charges, incomeEntries, assertNotClosedPeriod, commitChange, getNextIncomeNumber]);
+
+    return {
+      allocatedFromCredit: creditProposal.totalAllocatedFromCredit,
+      remainingAmount: creditProposal.remainingChargeAmount,
+      hasCrossQuarterWarning: creditProposal.hasCrossQuarterWarning
+    };
+  }, [lessons, assertNotClosedPeriod, commitChange, syncIncomeForCharge]);
 
   /**
    * POINT 2 FIX:
-   * Recording payment for a completed lesson as a clear, separate action.
+   * Recording payment for a completed lesson (pays remaining unpaid balance only).
    */
   const recordLessonPayment = useCallback(async (lessonId: UUID, method: PaymentMethod = 'blik') => {
     const lesson = lessons.find(l => l.id === lessonId);
@@ -711,7 +774,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const db = await IDBManager.getDB();
     const freshCharges = await IDBManager.getAll<Charge>(db, 'charges');
+    const freshPayments = await IDBManager.getAll<Payment>(db, 'payments');
     const freshAllocations = await IDBManager.getAll<PaymentAllocation>(db, 'payment_allocations');
+    const freshIncome = await IDBManager.getAll<IncomeEntry>(db, 'income_entries');
+
     const targetCharge = freshCharges.find(
       c => c.lesson_id === lesson.id &&
            c.charge_type === 'lesson' &&
@@ -719,21 +785,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
            !freshCharges.some(sc => sc.reverses_charge_id === c.id)
     );
 
+    const validPaymentIds = new Set(freshPayments.map(p => p.id));
+    const existingAllocated = targetCharge
+      ? freshAllocations
+          .filter(a => a.charge_id === targetCharge.id && validPaymentIds.has(a.payment_id))
+          .reduce((sum, a) => sum + a.amount, 0)
+      : 0;
+
+    const amountToPay = targetCharge
+      ? Math.max(0, targetCharge.amount - existingAllocated)
+      : lesson.price_snapshot;
+
     // Ochrona przed zdublowaną wpłatą: jeśli należność jest już w pełni opłacona, nic nie rób
-    if (targetCharge) {
-      const existingAllocated = freshAllocations
-        .filter(a => a.charge_id === targetCharge.id)
-        .reduce((sum, a) => sum + a.amount, 0);
-      if (existingAllocated >= targetCharge.amount) {
-        return;
-      }
+    if (amountToPay <= 0) {
+      return;
     }
 
-    // Create Payment
+    // Create Payment for the remaining amount only
     const newPayment: Payment = {
       id: generateUUID(),
       student_id: lesson.student_id,
-      amount: lesson.price_snapshot,
+      amount: amountToPay,
       received_date: dateToday,
       method,
       description: `Płatność ${method.toUpperCase()} za lekcję z ${lessonDate}`,
@@ -751,7 +823,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         id: generateUUID(),
         payment_id: newPayment.id,
         charge_id: targetCharge.id,
-        amount: lesson.price_snapshot,
+        amount: amountToPay,
         version: 1,
         created_at: nowIso,
         updated_at: nowIso
@@ -759,36 +831,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       await commitChange('payment_allocations', 'insert', newAlloc);
       setPaymentAllocations(prev => [...prev, newAlloc]);
 
-      // Re-derive IncomeEntry from allocations using deriveIncomeEntry (A4)
-      const currentAllocs = [...paymentAllocations, newAlloc];
-      const currentPayments = [...payments, newPayment];
-      const entry = incomeEntries.find(
-        e => (e.charge_id && e.charge_id === targetCharge.id) ||
-             (e.lesson_id && e.lesson_id === lesson.id) ||
-             (!e.lesson_id && e.service_date === lessonDate && e.student_id === lesson.student_id)
-      );
-
-      const year = Number(lessonDate.slice(0, 4));
-      const formattedNum = entry?.number || getNextIncomeNumber(year);
-
-      const updatedEntry = deriveIncomeEntry({
-        charge: targetCharge,
-        allocations: currentAllocs,
-        payments: currentPayments,
-        existingEntry: entry,
-        number: formattedNum,
-        nowIso
-      });
-
-      if (entry) {
-        await commitChange('income_entries', 'update', updatedEntry);
-        setIncomeEntries(prev => prev.map(e => e.id === entry.id ? updatedEntry : e));
-      } else {
-        await commitChange('income_entries', 'insert', updatedEntry);
-        setIncomeEntries(prev => [...prev, updatedEntry]);
-      }
+      const currentAllocs = [...freshAllocations, newAlloc];
+      const currentPayments = [...freshPayments, newPayment];
+      await syncIncomeForCharge(targetCharge, currentAllocs, currentPayments, freshIncome, nowIso);
     }
-  }, [lessons, charges, paymentAllocations, incomeEntries, todayStr, completeAndPayLesson, commitChange]);
+  }, [lessons, todayStr, completeAndPayLesson, commitChange, syncIncomeForCharge]);
 
   const updateLessonStatus = useCallback(async (lessonId: UUID, status: Lesson['status'], note?: string) => {
     const lesson = lessons.find(l => l.id === lessonId);
@@ -1019,7 +1066,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       amount: paymentData.amount || 0,
       received_date: receivedDate,
       method: paymentData.method || 'blik',
-      description: paymentData.description || 'Wpłata',
+      description: paymentData.description || (paymentData.payment_type === 'zwrot' ? 'Zwrot nadpłaty' : 'Wpłata'),
       payment_type: paymentData.payment_type || 'wplata',
       version: 1,
       created_at: nowIso,
@@ -1029,14 +1076,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await commitChange('payments', 'insert', newPayment);
     setPayments(prev => [...prev, newPayment]);
 
-    if (autoAllocate && newPayment.student_id) {
-      const studentCharges = charges.filter(c => c.student_id === newPayment.student_id);
-      const studentAllocs = paymentAllocations.filter(a => {
-        const c = charges.find(ch => ch.id === a.charge_id);
-        return c?.student_id === newPayment.student_id;
-      });
+    if (autoAllocate && newPayment.student_id && newPayment.payment_type === 'wplata') {
+      const db = await IDBManager.getDB();
+      const freshCharges = await IDBManager.getAll<Charge>(db, 'charges');
+      const freshPayments = await IDBManager.getAll<Payment>(db, 'payments');
+      const freshAllocations = await IDBManager.getAll<PaymentAllocation>(db, 'payment_allocations');
+      const freshLessons = await IDBManager.getAll<Lesson>(db, 'lessons');
+      const freshIncome = await IDBManager.getAll<IncomeEntry>(db, 'income_entries');
 
-      const proposed = proposeFifoAllocation(newPayment.amount, studentCharges, studentAllocs);
+      const studentCharges = freshCharges.filter(c => c.student_id === newPayment.student_id);
+      const studentChargeIds = new Set(studentCharges.map(c => c.id));
+      const studentAllocs = freshAllocations.filter(a => studentChargeIds.has(a.charge_id));
+
+      const proposed = proposeFifoAllocation(
+        newPayment.amount,
+        studentCharges,
+        studentAllocs,
+        freshPayments,
+        freshLessons
+      );
       const newAllocs: PaymentAllocation[] = [];
       const affectedChargeIds = new Set<string>();
 
@@ -1054,43 +1112,89 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         newAllocs.push(alloc);
         affectedChargeIds.add(item.chargeId);
       }
-      setPaymentAllocations(prev => [...prev, ...newAllocs]);
+      if (newAllocs.length > 0) {
+        setPaymentAllocations(prev => [...prev, ...newAllocs]);
+      }
 
       // Update IncomeEntries for ALL affected charges (A4)
-      const allUpdatedAllocs = [...paymentAllocations, ...newAllocs];
-      const allUpdatedPayments = [...payments, newPayment];
+      const allUpdatedAllocs = [...freshAllocations, ...newAllocs];
+      const allUpdatedPayments = freshPayments.some(p => p.id === newPayment.id)
+        ? freshPayments
+        : [...freshPayments, newPayment];
+      const workingIncome = [...freshIncome];
 
       for (const chargeId of affectedChargeIds) {
-        const ch = charges.find(c => c.id === chargeId);
+        const ch = freshCharges.find(c => c.id === chargeId);
         if (ch) {
-          const existingIncome = incomeEntries.find(
-            e => (e.charge_id && e.charge_id === ch.id) || (ch.lesson_id && e.lesson_id === ch.lesson_id)
-          );
-          const year = Number(ch.accrual_date.slice(0, 4));
-          const formattedNum = existingIncome?.number || getNextIncomeNumber(year);
-
-          const updatedEntry = deriveIncomeEntry({
-            charge: ch,
-            allocations: allUpdatedAllocs,
-            payments: allUpdatedPayments,
-            existingEntry: existingIncome,
-            number: formattedNum,
-            nowIso
-          });
-
-          if (existingIncome) {
-            await commitChange('income_entries', 'update', updatedEntry);
-            setIncomeEntries(prev => prev.map(e => e.id === existingIncome.id ? updatedEntry : e));
-          } else {
-            await commitChange('income_entries', 'insert', updatedEntry);
-            setIncomeEntries(prev => [...prev, updatedEntry]);
-          }
+          const updatedEntry = await syncIncomeForCharge(ch, allUpdatedAllocs, allUpdatedPayments, workingIncome, nowIso);
+          const idx = workingIncome.findIndex(e => e.id === updatedEntry.id);
+          if (idx >= 0) workingIncome[idx] = updatedEntry;
+          else workingIncome.push(updatedEntry);
         }
       }
     }
 
     return newPayment;
-  }, [todayStr, assertNotClosedPeriod, charges, paymentAllocations, commitChange]);
+  }, [todayStr, assertNotClosedPeriod, commitChange, syncIncomeForCharge]);
+
+  /**
+   * Ręczne lub półautomatyczne rozliczenie istniejących zaległości ucznia ze zgromadzonej nadpłaty (FIFO).
+   */
+  const applyCreditToOpenCharges = useCallback(async (studentId: UUID): Promise<{ allocatedTotal: number; hasCrossQuarterWarning: boolean }> => {
+    const db = await IDBManager.getDB();
+    const freshCharges = await IDBManager.getAll<Charge>(db, 'charges');
+    const freshPayments = await IDBManager.getAll<Payment>(db, 'payments');
+    const freshAllocations = await IDBManager.getAll<PaymentAllocation>(db, 'payment_allocations');
+    const freshLessons = await IDBManager.getAll<Lesson>(db, 'lessons');
+    const freshIncome = await IDBManager.getAll<IncomeEntry>(db, 'income_entries');
+
+    const studentCharges = freshCharges.filter(c => c.student_id === studentId);
+    const balanceMap = getChargesBalance(studentCharges, freshAllocations, freshPayments, freshLessons);
+    const openCharges = Array.from(balanceMap.values())
+      .filter(b => b.remainingAmount > 0 && b.charge.amount > 0)
+      .sort((a, b) => a.charge.accrual_date.localeCompare(b.charge.accrual_date) || a.charge.created_at.localeCompare(b.charge.created_at));
+
+    const nowIso = new Date().toISOString();
+    let workingAllocations = [...freshAllocations];
+    const createdAllocs: PaymentAllocation[] = [];
+    const workingIncome = [...freshIncome];
+    let allocatedTotal = 0;
+    let hasCrossQuarterWarning = false;
+
+    for (const item of openCharges) {
+      const proposal = proposeCreditAllocationForCharge(item.charge, freshPayments, workingAllocations, freshCharges);
+      if (proposal.totalAllocatedFromCredit <= 0) continue;
+
+      for (const allocPlan of proposal.allocations) {
+        const alloc: PaymentAllocation = {
+          id: generateUUID(),
+          payment_id: allocPlan.paymentId,
+          charge_id: item.charge.id,
+          amount: allocPlan.amount,
+          version: 1,
+          created_at: nowIso,
+          updated_at: nowIso
+        };
+        await commitChange('payment_allocations', 'insert', alloc);
+        createdAllocs.push(alloc);
+        workingAllocations.push(alloc);
+      }
+
+      allocatedTotal += proposal.totalAllocatedFromCredit;
+      if (proposal.hasCrossQuarterWarning) hasCrossQuarterWarning = true;
+
+      const updatedEntry = await syncIncomeForCharge(item.charge, workingAllocations, freshPayments, workingIncome, nowIso);
+      const idx = workingIncome.findIndex(e => e.id === updatedEntry.id);
+      if (idx >= 0) workingIncome[idx] = updatedEntry;
+      else workingIncome.push(updatedEntry);
+    }
+
+    if (createdAllocs.length > 0) {
+      setPaymentAllocations(prev => [...prev, ...createdAllocs]);
+    }
+
+    return { allocatedTotal, hasCrossQuarterWarning };
+  }, [commitChange, syncIncomeForCharge]);
 
   const closePeriod = useCallback(async (periodId: UUID) => {
     if (offlineQueue.length > 0) {
@@ -1378,6 +1482,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     completeAndPayLesson,
     markLessonCompleted,
     recordLessonPayment,
+    applyCreditToOpenCharges,
     updateLessonStatus,
     rescheduleLesson,
     createLesson,
@@ -1436,6 +1541,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     completeAndPayLesson,
     markLessonCompleted,
     recordLessonPayment,
+    applyCreditToOpenCharges,
     updateLessonStatus,
     rescheduleLesson,
     createLesson,

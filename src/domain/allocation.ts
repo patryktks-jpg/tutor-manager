@@ -1,5 +1,6 @@
 import { Charge, Lesson, Payment, PaymentAllocation, UUID } from './types';
 import { Money } from './money';
+import { getQuarterForDate } from './limit';
 
 export interface ChargeBalance {
   charge: Charge;
@@ -99,7 +100,9 @@ export function getChargesBalance(
 export function proposeFifoAllocation(
   paymentAmount: number,
   studentCharges: Charge[],
-  existingAllocations: PaymentAllocation[]
+  existingAllocations: PaymentAllocation[],
+  payments?: Payment[],
+  lessons?: Lesson[]
 ): {
   allocations: ProposedAllocation[];
   allocatedTotal: number;
@@ -107,7 +110,7 @@ export function proposeFifoAllocation(
 } {
   Money.assertInteger(paymentAmount);
 
-  const balanceMap = getChargesBalance(studentCharges, existingAllocations);
+  const balanceMap = getChargesBalance(studentCharges, existingAllocations, payments, lessons);
 
   // Filter charges with positive remainder, sorted by accrual_date ascending (FIFO - oldest first)
   const openCharges = Array.from(balanceMap.values())
@@ -133,6 +136,144 @@ export function proposeFifoAllocation(
     allocations: result,
     allocatedTotal: paymentAmount - remainingPayment,
     creditOverpayment: remainingPayment
+  };
+}
+
+export interface CreditPaymentSlice {
+  payment: Payment;
+  availableAmount: number;
+}
+
+export interface StudentCreditInfo {
+  totalAvailableCredit: number;
+  creditPayments: CreditPaymentSlice[];
+}
+
+export interface ProposedCreditAllocation {
+  paymentId: UUID;
+  paymentDate: string;
+  paymentMethod: Payment['method'];
+  chargeId: UUID;
+  amount: number;
+  isCrossQuarter: boolean;
+}
+
+export interface CreditAllocationProposal {
+  allocations: ProposedCreditAllocation[];
+  totalAllocatedFromCredit: number;
+  remainingChargeAmount: number;
+  remainingCreditAfter: number;
+  hasCrossQuarterWarning: boolean;
+}
+
+/**
+ * Computes unallocated credit (overpayment) slices for a student in FIFO order,
+ * ignoring allocations tied to storned charges and deducting any refunds ('zwrot').
+ */
+export function getAvailableCreditPayments(
+  studentId: UUID,
+  payments: Payment[],
+  allocations: PaymentAllocation[],
+  charges: Charge[]
+): StudentCreditInfo {
+  const stornedChargeIds = new Set(
+    charges.filter(c => c.reverses_charge_id).map(c => c.reverses_charge_id!)
+  );
+  const validChargeIds = new Set(
+    charges
+      .filter(c => c.amount > 0 && !c.reverses_charge_id && !stornedChargeIds.has(c.id))
+      .map(c => c.id)
+  );
+
+  const studentIncoming = payments
+    .filter(p => p.student_id === studentId && p.payment_type === 'wplata')
+    .sort((a, b) => a.received_date.localeCompare(b.received_date) || a.created_at.localeCompare(b.created_at));
+
+  let remainingRefunds = payments
+    .filter(p => p.student_id === studentId && p.payment_type === 'zwrot')
+    .reduce((sum, p) => sum + p.amount, 0);
+
+  const creditPayments: CreditPaymentSlice[] = [];
+  let totalAvailableCredit = 0;
+
+  for (const p of studentIncoming) {
+    const allocatedFromP = allocations
+      .filter(a => a.payment_id === p.id && validChargeIds.has(a.charge_id))
+      .reduce((sum, a) => sum + a.amount, 0);
+
+    let unallocated = Math.max(0, p.amount - allocatedFromP);
+    if (unallocated > 0 && remainingRefunds > 0) {
+      const deductedByRefund = Math.min(unallocated, remainingRefunds);
+      unallocated -= deductedByRefund;
+      remainingRefunds -= deductedByRefund;
+    }
+
+    if (unallocated > 0) {
+      creditPayments.push({ payment: p, availableAmount: unallocated });
+      totalAvailableCredit += unallocated;
+    }
+  }
+
+  return {
+    totalAvailableCredit,
+    creditPayments
+  };
+}
+
+/**
+ * Proposes FIFO allocations from a student's available credit to settle a specific charge.
+ */
+export function proposeCreditAllocationForCharge(
+  targetCharge: Charge,
+  payments: Payment[],
+  allocations: PaymentAllocation[],
+  charges: Charge[]
+): CreditAllocationProposal {
+  const validPaymentIds = new Set(payments.map(p => p.id));
+  const alreadyAllocated = allocations
+    .filter(a => a.charge_id === targetCharge.id && validPaymentIds.has(a.payment_id))
+    .reduce((sum, a) => sum + a.amount, 0);
+
+  let needed = Math.max(0, targetCharge.amount - alreadyAllocated);
+  const creditInfo = getAvailableCreditPayments(targetCharge.student_id, payments, allocations, charges);
+
+  const proposedAllocs: ProposedCreditAllocation[] = [];
+  let totalAllocatedFromCredit = 0;
+  let hasCrossQuarterWarning = false;
+  const chargeQuarter = getQuarterForDate(targetCharge.accrual_date);
+
+  for (const slice of creditInfo.creditPayments) {
+    if (needed <= 0) break;
+
+    const take = Math.min(needed, slice.availableAmount);
+    const paymentQuarter = getQuarterForDate(slice.payment.received_date);
+    const isCrossQuarter =
+      paymentQuarter.year !== chargeQuarter.year ||
+      paymentQuarter.quarter !== chargeQuarter.quarter;
+
+    if (isCrossQuarter) {
+      hasCrossQuarterWarning = true;
+    }
+
+    proposedAllocs.push({
+      paymentId: slice.payment.id,
+      paymentDate: slice.payment.received_date,
+      paymentMethod: slice.payment.method,
+      chargeId: targetCharge.id,
+      amount: take,
+      isCrossQuarter
+    });
+
+    needed -= take;
+    totalAllocatedFromCredit += take;
+  }
+
+  return {
+    allocations: proposedAllocs,
+    totalAllocatedFromCredit,
+    remainingChargeAmount: needed,
+    remainingCreditAfter: Math.max(0, creditInfo.totalAvailableCredit - totalAllocatedFromCredit),
+    hasCrossQuarterWarning
   };
 }
 

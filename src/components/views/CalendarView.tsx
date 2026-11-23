@@ -3,6 +3,7 @@ import { useApp } from '../../context/AppContext';
 import { Money } from '../../domain/money';
 import { Lesson, UUID } from '../../domain/types';
 import { findLessonConflicts } from '../../domain/series';
+import { getAvailableCreditPayments } from '../../domain/allocation';
 import { getWarsawDateStr } from '../../domain/dateUtils';
 import { IconAlertTriangle, IconCheck, IconPlus, IconX, IconRefresh } from '../common/Icons';
 
@@ -10,6 +11,9 @@ export const CalendarView: React.FC = () => {
   const {
     lessons,
     students,
+    charges,
+    payments,
+    paymentAllocations,
     todayStr,
     createLesson,
     updateLessonStatus,
@@ -462,6 +466,12 @@ export const CalendarView: React.FC = () => {
         const isCancelled = selectedLesson.status === 'cancelled_student' ||
           selectedLesson.status === 'cancelled_tutor' ||
           selectedLesson.status === 'no_show';
+        const studentCredit = getAvailableCreditPayments(
+          selectedLesson.student_id,
+          payments,
+          paymentAllocations,
+          charges
+        ).totalAvailableCredit;
 
         return (
           <div className="ios-modal-overlay" onClick={() => setShowRescheduleModal(false)}>
@@ -519,6 +529,22 @@ export const CalendarView: React.FC = () => {
                     Zmień status lekcji:
                   </label>
 
+                  {selectedLesson.status !== 'completed' && studentCredit > 0 && (
+                    <div
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: 10,
+                        background: 'rgba(0, 122, 255, 0.1)',
+                        border: '1px solid rgba(0, 122, 255, 0.25)',
+                        color: 'var(--ios-blue)',
+                        fontSize: 12,
+                        fontWeight: 600
+                      }}
+                    >
+                      💰 Nadpłata ucznia: {Money.format(studentCredit)} — oznaczenie lekcji jako odbytej automatycznie ją rozliczy
+                    </div>
+                  )}
+
                   {/* Button to restore cancelled lesson */}
                   {isCancelled && (
                     <button
@@ -557,7 +583,7 @@ export const CalendarView: React.FC = () => {
                           setShowRescheduleModal(false);
                         }}
                       >
-                        <IconCheck size={16} /> Oznacz jako odbytą
+                        <IconCheck size={16} /> {studentCredit > 0 ? 'Oznacz jako odbytą (z nadpłaty)' : 'Oznacz jako odbytą'}
                       </button>
                     )}
                     {!isCancelled && (

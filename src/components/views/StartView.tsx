@@ -2,7 +2,8 @@ import React, { useState, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { Money } from '../../domain/money';
 import { Lesson, PaymentMethod, Student } from '../../domain/types';
-import { getChargesBalance } from '../../domain/allocation';
+import { getChargesBalance, getAvailableCreditPayments, StudentCreditInfo } from '../../domain/allocation';
+import { getQuarterForDate } from '../../domain/limit';
 import { getWarsawWeekRange } from '../../domain/dateUtils';
 import { generateSmsLink, generateWhatsAppLink, buildPaymentReminderText } from '../../domain/reminders';
 import { SwipeableCard } from '../common/SwipeableCard';
@@ -33,6 +34,7 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
     completeAndPayLesson,
     markLessonCompleted,
     recordLessonPayment,
+    applyCreditToOpenCharges,
     updateLessonStatus,
     rescheduleLesson
   } = useApp();
@@ -120,6 +122,15 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
   const balanceMap = useMemo(() => {
     return getChargesBalance(charges, paymentAllocations, payments, lessons);
   }, [charges, paymentAllocations, payments, lessons]);
+
+  // Precomputed available credit (overpayment) per student
+  const studentCreditMap = useMemo(() => {
+    const map = new Map<string, StudentCreditInfo>();
+    for (const s of students) {
+      map.set(s.id, getAvailableCreditPayments(s.id, payments, paymentAllocations, charges));
+    }
+    return map;
+  }, [students, payments, paymentAllocations, charges]);
 
   // Past unconfirmed lessons (start_at < todayStr and not yet completed/cancelled) (B1)
   const unconfirmedLessons = useMemo(() => {
@@ -298,13 +309,24 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
               const student = students.find(s => s.id === lesson.student_id);
               const lessonDate = lesson.start_at.slice(0, 10);
               const lessonTime = lesson.start_at.slice(11, 16);
+              const studentCredit = studentCreditMap.get(lesson.student_id)?.totalAvailableCredit || 0;
 
               return (
                 <div key={lesson.id} className="ios-card" style={{ marginBottom: 0, borderLeft: '4px solid var(--ios-amber)' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 8 }}>
                     <div>
-                      <div style={{ fontWeight: 700, fontSize: 15 }}>
-                        {student ? `${student.first_name} ${student.last_name}` : 'Uczeń'}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span style={{ fontWeight: 700, fontSize: 15 }}>
+                          {student ? `${student.first_name} ${student.last_name}` : 'Uczeń'}
+                        </span>
+                        {studentCredit > 0 && (
+                          <span
+                            className="ios-badge"
+                            style={{ backgroundColor: 'rgba(0,122,255,0.12)', color: 'var(--ios-blue)', fontSize: 10 }}
+                          >
+                            Nadpłata: {Money.format(studentCredit)}
+                          </span>
+                        )}
                       </div>
                       <div style={{ fontSize: 12, color: 'var(--ios-text-secondary)' }}>
                         {lessonDate} o {lessonTime} • {lesson.subject}
@@ -316,7 +338,7 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
                   </div>
                   <div style={{ display: 'flex', gap: 8 }}>
                     <button
-                      onClick={() => openPayDialog(lesson)}
+                      onClick={() => openActionMenu(lesson)}
                       className="ios-btn ios-btn-primary"
                       style={{ flex: 1, padding: '8px 12px', fontSize: 13, minHeight: 34 }}
                     >
@@ -428,6 +450,7 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
             );
             const b = charge ? balanceMap.get(charge.id) : null;
             const isPaid = b?.status === 'paid';
+            const studentCredit = studentCreditMap.get(lesson.student_id)?.totalAvailableCredit || 0;
 
             return (
               <SwipeableCard
@@ -459,7 +482,7 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
                   }}
                 >
                   <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 2 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 2, flexWrap: 'wrap' }}>
                       <span style={{ fontSize: 16, fontWeight: 700 }}>{timeStr}</span>
                       <span style={{ fontSize: 12, color: 'var(--ios-text-secondary)' }}>({lesson.duration_min} min)</span>
                       {isCancelled ? (
@@ -467,9 +490,19 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
                       ) : isPaid ? (
                         <span className="ios-badge ios-badge-green">Opłacona</span>
                       ) : isCompleted ? (
-                        <span className="ios-badge ios-badge-amber">Do zapłaty</span>
+                        <span className="ios-badge ios-badge-amber">
+                          {b?.status === 'partial' ? `Do dopłaty ${Money.format(b.remainingAmount)}` : 'Do zapłaty'}
+                        </span>
                       ) : (
                         <span className="ios-badge ios-badge-blue">Plan</span>
+                      )}
+                      {!isCompleted && !isCancelled && studentCredit > 0 && (
+                        <span
+                          className="ios-badge"
+                          style={{ backgroundColor: 'rgba(0,122,255,0.12)', color: 'var(--ios-blue)', fontSize: 10 }}
+                        >
+                          Nadpłata: {Money.format(studentCredit)}
+                        </span>
                       )}
                     </div>
                     <div style={{ fontSize: 16, fontWeight: 600 }}>
@@ -627,59 +660,102 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
             </p>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {selectedLesson.status !== 'completed' && (
-                <div>
-                  <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 8 }}>
-                    Wybierz formę płatności za lekcję:
-                  </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, marginBottom: 10 }}>
-                    <button
-                      className="ios-btn ios-btn-success"
-                      style={{ padding: '10px 4px', fontSize: 13, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}
-                      onClick={async () => {
-                        await completeAndPayLesson(selectedLesson.id, 'blik');
-                        setShowActionModal(false);
-                      }}
-                    >
-                      <span style={{ fontWeight: 800 }}>BLIK</span>
-                      <span style={{ fontSize: 10, opacity: 0.85 }}>Zapłacona</span>
-                    </button>
-                    <button
-                      className="ios-btn ios-btn-primary"
-                      style={{ padding: '10px 4px', fontSize: 13, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}
-                      onClick={async () => {
-                        await completeAndPayLesson(selectedLesson.id, 'przelew');
-                        setShowActionModal(false);
-                      }}
-                    >
-                      <span style={{ fontWeight: 800 }}>Przelew</span>
-                      <span style={{ fontSize: 10, opacity: 0.85 }}>Zapłacona</span>
-                    </button>
+              {selectedLesson.status !== 'completed' && (() => {
+                const creditInfo = studentCreditMap.get(selectedLesson.student_id);
+                const studentCredit = creditInfo?.totalAvailableCredit || 0;
+                const coveredAmount = Math.min(studentCredit, selectedLesson.price_snapshot);
+                const remainingAfter = studentCredit - coveredAmount;
+                const remainingDebt = selectedLesson.price_snapshot - coveredAmount;
+                const lessonQuarter = getQuarterForDate(selectedLesson.start_at.slice(0, 10));
+                const oldestCreditQuarter = creditInfo?.creditPayments[0]
+                  ? getQuarterForDate(creditInfo.creditPayments[0].payment.received_date)
+                  : null;
+                const hasCrossQuarter = oldestCreditQuarter
+                  ? (oldestCreditQuarter.year !== lessonQuarter.year || oldestCreditQuarter.quarter !== lessonQuarter.quarter)
+                  : false;
+
+                return (
+                  <div>
+                    {studentCredit > 0 && (
+                      <div style={{ marginBottom: 12 }}>
+                        <button
+                          className="ios-btn ios-btn-success"
+                          style={{
+                            width: '100%',
+                            fontWeight: 700,
+                            fontSize: 13,
+                            background: 'linear-gradient(135deg, var(--ios-green), var(--ios-blue))'
+                          }}
+                          onClick={async () => {
+                            await markLessonCompleted(selectedLesson.id);
+                            setShowActionModal(false);
+                          }}
+                        >
+                          <IconCheck size={16} />{' '}
+                          {studentCredit >= selectedLesson.price_snapshot
+                            ? `Zrealizowana — rozlicz z nadpłaty (-${Money.format(coveredAmount)}, zostanie ${Money.format(remainingAfter)})`
+                            : `Zrealizowana — użyj ${Money.format(coveredAmount)} z nadpłaty (zostanie ${Money.format(remainingDebt)} do dopłaty)`}
+                        </button>
+                        {hasCrossQuarter && (
+                          <div style={{ fontSize: 11, color: 'var(--ios-amber)', marginTop: 4, lineHeight: 1.3 }}>
+                            ℹ️ Wpłata z góry pochodzi z innego kwartału niż lekcja — warto potwierdzić ujęcie z księgowym.
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 8 }}>
+                      {studentCredit > 0 ? 'Lub przyjmij nową wpłatę:' : 'Wybierz formę płatności za lekcję:'}
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, marginBottom: 10 }}>
+                      <button
+                        className="ios-btn ios-btn-success"
+                        style={{ padding: '10px 4px', fontSize: 13, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}
+                        onClick={async () => {
+                          await completeAndPayLesson(selectedLesson.id, 'blik');
+                          setShowActionModal(false);
+                        }}
+                      >
+                        <span style={{ fontWeight: 800 }}>BLIK</span>
+                        <span style={{ fontSize: 10, opacity: 0.85 }}>Zapłacona</span>
+                      </button>
+                      <button
+                        className="ios-btn ios-btn-primary"
+                        style={{ padding: '10px 4px', fontSize: 13, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}
+                        onClick={async () => {
+                          await completeAndPayLesson(selectedLesson.id, 'przelew');
+                          setShowActionModal(false);
+                        }}
+                      >
+                        <span style={{ fontWeight: 800 }}>Przelew</span>
+                        <span style={{ fontSize: 10, opacity: 0.85 }}>Zapłacona</span>
+                      </button>
+                      <button
+                        className="ios-btn ios-btn-secondary"
+                        style={{ padding: '10px 4px', fontSize: 13, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}
+                        onClick={async () => {
+                          await completeAndPayLesson(selectedLesson.id, 'gotowka');
+                          setShowActionModal(false);
+                        }}
+                      >
+                        <span style={{ fontWeight: 800 }}>Gotówka</span>
+                        <span style={{ fontSize: 10, opacity: 0.85 }}>Zapłacona</span>
+                      </button>
+                    </div>
+
                     <button
                       className="ios-btn ios-btn-secondary"
-                      style={{ padding: '10px 4px', fontSize: 13, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}
+                      style={{ width: '100%', fontSize: 13 }}
                       onClick={async () => {
-                        await completeAndPayLesson(selectedLesson.id, 'gotowka');
+                        await markLessonCompleted(selectedLesson.id);
                         setShowActionModal(false);
                       }}
                     >
-                      <span style={{ fontWeight: 800 }}>Gotówka</span>
-                      <span style={{ fontSize: 10, opacity: 0.85 }}>Zapłacona</span>
+                      <IconCheck size={16} /> Zrealizowana (Do zapłaty później)
                     </button>
                   </div>
-
-                  <button
-                    className="ios-btn ios-btn-secondary"
-                    style={{ width: '100%', fontSize: 13 }}
-                    onClick={async () => {
-                      await markLessonCompleted(selectedLesson.id);
-                      setShowActionModal(false);
-                    }}
-                  >
-                    <IconCheck size={16} /> Zrealizowana (Do zapłaty później)
-                  </button>
-                </div>
-              )}
+                );
+              })()}
 
               {/* Revert / Un-cancel button for cancelled lessons */}
               {(selectedLesson.status === 'cancelled_student' ||
@@ -704,6 +780,7 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
                        !charges.some(sc => sc.reverses_charge_id === c.id)
                 );
                 const isPaid = charge ? balanceMap.get(charge.id)?.status === 'paid' : false;
+                const studentCredit = studentCreditMap.get(selectedLesson.student_id)?.totalAvailableCredit || 0;
                 return (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                     {isPaid ? (
@@ -711,15 +788,29 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
                         ✓ Lekcja jest w pełni opłacona
                       </div>
                     ) : (
-                      <button
-                        className="ios-btn ios-btn-success"
-                        onClick={() => {
-                          setShowActionModal(false);
-                          setShowPayModal(true);
-                        }}
-                      >
-                        <IconCheck size={18} /> Zarejestruj wpłatę
-                      </button>
+                      <>
+                        {studentCredit > 0 && (
+                          <button
+                            className="ios-btn ios-btn-primary"
+                            style={{ fontWeight: 700 }}
+                            onClick={async () => {
+                              await applyCreditToOpenCharges(selectedLesson.student_id);
+                              setShowActionModal(false);
+                            }}
+                          >
+                            <IconCheck size={18} /> Rozlicz z nadpłaty (dostępne: {Money.format(studentCredit)})
+                          </button>
+                        )}
+                        <button
+                          className="ios-btn ios-btn-success"
+                          onClick={() => {
+                            setShowActionModal(false);
+                            setShowPayModal(true);
+                          }}
+                        >
+                          <IconCheck size={18} /> Zarejestruj wpłatę
+                        </button>
+                      </>
                     )}
                     <button
                       className="ios-btn ios-btn-secondary"
@@ -797,43 +888,54 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
       )}
 
       {/* Pay modal */}
-      {showPayModal && selectedLesson && (
-        <div className="ios-modal-overlay" onClick={() => setShowPayModal(false)}>
-          <div className="ios-modal-content" onClick={e => e.stopPropagation()}>
-            <div className="ios-modal-grabber" />
-            <h3 style={{ fontSize: 18, fontWeight: 700, marginBottom: 6 }}>Zarejestruj wpłatę za lekcję</h3>
-            <p style={{ fontSize: 13, color: 'var(--ios-text-secondary)', marginBottom: 14 }}>
-              Kwota do zapłaty: <strong>{Money.format(selectedLesson.price_snapshot)}</strong>
-            </p>
+      {showPayModal && selectedLesson && (() => {
+        const activeCharge = charges.find(
+          c => c.lesson_id === selectedLesson.id &&
+               c.amount > 0 &&
+               !charges.some(sc => sc.reverses_charge_id === c.id)
+        );
+        const remainingToPay = activeCharge
+          ? (balanceMap.get(activeCharge.id)?.remainingAmount ?? selectedLesson.price_snapshot)
+          : selectedLesson.price_snapshot;
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div>
-                <label style={{ fontSize: 12, fontWeight: 600 }}>Metoda płatności:</label>
-                <select
-                  className="ios-input"
-                  value={payMethod}
-                  onChange={e => setPayMethod(e.target.value as PaymentMethod)}
+        return (
+          <div className="ios-modal-overlay" onClick={() => setShowPayModal(false)}>
+            <div className="ios-modal-content" onClick={e => e.stopPropagation()}>
+              <div className="ios-modal-grabber" />
+              <h3 style={{ fontSize: 18, fontWeight: 700, marginBottom: 6 }}>Zarejestruj wpłatę za lekcję</h3>
+              <p style={{ fontSize: 13, color: 'var(--ios-text-secondary)', marginBottom: 14 }}>
+                Kwota do zapłaty: <strong>{Money.format(remainingToPay)}</strong>
+              </p>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div>
+                  <label style={{ fontSize: 12, fontWeight: 600 }}>Metoda płatności:</label>
+                  <select
+                    className="ios-input"
+                    value={payMethod}
+                    onChange={e => setPayMethod(e.target.value as PaymentMethod)}
+                  >
+                    <option value="blik">BLIK</option>
+                    <option value="gotowka">Gotówka</option>
+                    <option value="przelew">Przelew</option>
+                    <option value="inna">Inna</option>
+                  </select>
+                </div>
+
+                <button
+                  className="ios-btn ios-btn-success"
+                  onClick={async () => {
+                    await recordLessonPayment(selectedLesson.id, payMethod);
+                    setShowPayModal(false);
+                  }}
                 >
-                  <option value="blik">BLIK</option>
-                  <option value="gotowka">Gotówka</option>
-                  <option value="przelew">Przelew</option>
-                  <option value="inna">Inna</option>
-                </select>
+                  <IconCheck size={18} /> Zaksięguj wpłatę ({Money.format(remainingToPay)} • {payMethod.toUpperCase()})
+                </button>
               </div>
-
-              <button
-                className="ios-btn ios-btn-success"
-                onClick={async () => {
-                  await recordLessonPayment(selectedLesson.id, payMethod);
-                  setShowPayModal(false);
-                }}
-              >
-                <IconCheck size={18} /> Zaksięguj wpłatę ({payMethod.toUpperCase()})
-              </button>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Rejected Operations Modal (PUNKT 2 FIX) */}
       {showRejectedModal && (

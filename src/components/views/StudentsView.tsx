@@ -1,8 +1,13 @@
 import React, { useState, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { Money } from '../../domain/money';
-import { Student, StudentStatus, PaymentMethod } from '../../domain/types';
-import { getStudentFinancialSummary } from '../../domain/allocation';
+import { Student, StudentStatus, PaymentMethod, PaymentType } from '../../domain/types';
+import {
+  getStudentFinancialSummary,
+  getAvailableCreditPayments,
+  getChargesBalance,
+  proposeFifoAllocation
+} from '../../domain/allocation';
 import { IconCheck, IconPhone, IconPlus, IconEdit } from '../common/Icons';
 
 export const POLISH_MONTHS = [
@@ -33,10 +38,13 @@ export const StudentsView: React.FC = () => {
     lessons,
     charges,
     payments,
+    paymentAllocations,
+    todayStr,
     createStudent,
     updateStudent,
     anonymizeStudent,
-    recordPayment
+    recordPayment,
+    applyCreditToOpenCharges
   } = useApp();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -116,6 +124,59 @@ export const StudentsView: React.FC = () => {
   const [payAmountStr, setPayAmountStr] = useState('70,00');
   const [payMethod, setPayMethod] = useState<PaymentMethod>('blik');
   const [payDesc, setPayDesc] = useState('Wpłata za lekcje');
+  const [payType, setPayType] = useState<PaymentType>('wplata');
+  const [payDate, setPayDate] = useState(todayStr);
+
+  // Per-student exact unpaid debt + available credit balance
+  const studentBalanceMap = useMemo(() => {
+    const balanceMap = getChargesBalance(charges, paymentAllocations, payments, lessons);
+    const map = new Map<string, { debt: number; credit: number; estimatedLessons: number }>();
+
+    for (const s of students) {
+      let debt = 0;
+      for (const item of balanceMap.values()) {
+        if (item.charge.student_id === s.id && item.remainingAmount > 0) {
+          debt += item.remainingAmount;
+        }
+      }
+      const credit = getAvailableCreditPayments(s.id, payments, paymentAllocations, charges).totalAvailableCredit;
+      const estimatedLessons = s.default_rate > 0 ? Math.floor(credit / s.default_rate) : 0;
+      map.set(s.id, { debt, credit, estimatedLessons });
+    }
+    return map;
+  }, [students, charges, paymentAllocations, payments, lessons]);
+
+  const openStudentPayModal = (
+    student: Student,
+    type: PaymentType = 'wplata',
+    amountGrosze?: number,
+    desc?: string
+  ) => {
+    const info = studentBalanceMap.get(student.id);
+    const defaultAmt =
+      amountGrosze !== undefined
+        ? amountGrosze
+        : type === 'zwrot'
+          ? (info?.credit || 0)
+          : student.default_rate;
+    setPayType(type);
+    setPayDate(todayStr);
+    setPayAmountStr(Money.format(defaultAmt, false));
+    setPayDesc(desc || (type === 'zwrot' ? 'Zwrot nadpłaty' : 'Wpłata z góry'));
+    setShowPayModal(true);
+  };
+
+  // Live FIFO + overpayment preview for the selected student's modal
+  const payPreview = useMemo(() => {
+    if (!selectedStudent || payType !== 'wplata') return null;
+    const amountGrosze = Money.parse(payAmountStr || '0');
+    if (amountGrosze <= 0) return null;
+
+    const studentCharges = charges.filter(c => c.student_id === selectedStudent.id);
+    const studentChargeIds = new Set(studentCharges.map(c => c.id));
+    const studentAllocs = paymentAllocations.filter(a => studentChargeIds.has(a.charge_id));
+    return proposeFifoAllocation(amountGrosze, studentCharges, studentAllocs, payments, lessons);
+  }, [selectedStudent, payType, payAmountStr, charges, paymentAllocations, payments, lessons]);
 
   // Filter students
   const filteredStudents = useMemo(() => {
@@ -128,12 +189,11 @@ export const StudentsView: React.FC = () => {
 
       if (filterType === 'active') return s.status === 'active';
       if (filterType === 'debt') {
-        const sum = getStudentFinancialSummary(s.id, charges, payments);
-        return sum.debt > 0;
+        return (studentBalanceMap.get(s.id)?.debt || 0) > 0;
       }
       return true;
     });
-  }, [students, searchQuery, filterType, charges, payments]);
+  }, [students, searchQuery, filterType, studentBalanceMap]);
 
   const handleAddStudentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -169,12 +229,25 @@ export const StudentsView: React.FC = () => {
     if (!selectedStudent) return;
 
     const amountGrosze = Money.parse(payAmountStr);
+    if (amountGrosze <= 0) {
+      alert('Podaj prawidłową kwotę.');
+      return;
+    }
+
+    const availableCredit = studentBalanceMap.get(selectedStudent.id)?.credit || 0;
+    if (payType === 'zwrot' && amountGrosze > availableCredit) {
+      alert(`Kwota zwrotu przekracza dostępną nadpłatę (${Money.format(availableCredit)}).`);
+      return;
+    }
+
     await recordPayment({
       student_id: selectedStudent.id,
       amount: amountGrosze,
+      received_date: payDate || todayStr,
       method: payMethod,
-      description: payDesc
-    }, true);
+      payment_type: payType,
+      description: payDesc || (payType === 'zwrot' ? 'Zwrot nadpłaty' : 'Wpłata za lekcje')
+    }, payType === 'wplata');
 
     setShowPayModal(false);
   };
@@ -237,7 +310,7 @@ export const StudentsView: React.FC = () => {
       {/* Students List */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         {filteredStudents.map(student => {
-          const summary = getStudentFinancialSummary(student.id, charges, payments);
+          const bal = studentBalanceMap.get(student.id) || { debt: 0, credit: 0, estimatedLessons: 0 };
           const studentGuardians = guardians.filter(g => g.student_id === student.id);
 
           return (
@@ -278,18 +351,18 @@ export const StudentsView: React.FC = () => {
               </div>
 
               <div style={{ textAlign: 'right' }}>
-                {summary.debt > 0 ? (
+                {bal.debt > 0 ? (
                   <div>
                     <span style={{ fontSize: 12, color: 'var(--ios-red)', fontWeight: 600 }}>Dług</span>
                     <div style={{ fontSize: 16, fontWeight: 700, color: 'var(--ios-red)' }}>
-                      {Money.format(summary.debt)}
+                      {Money.format(bal.debt)}
                     </div>
                   </div>
-                ) : summary.creditBalance > 0 ? (
+                ) : bal.credit > 0 ? (
                   <div>
                     <span style={{ fontSize: 12, color: 'var(--ios-green)', fontWeight: 600 }}>Nadpłata</span>
                     <div style={{ fontSize: 16, fontWeight: 700, color: 'var(--ios-green)' }}>
-                      {Money.format(summary.creditBalance)}
+                      +{Money.format(bal.credit)}
                     </div>
                   </div>
                 ) : (
@@ -302,141 +375,205 @@ export const StudentsView: React.FC = () => {
       </div>
 
       {/* Student Details Modal */}
-      {selectedStudent && (
-        <div className="ios-modal-overlay" onClick={() => setSelectedStudent(null)}>
-          <div className="ios-modal-content" onClick={e => e.stopPropagation()}>
-            <div className="ios-modal-grabber" />
+      {selectedStudent && (() => {
+        const selectedBal = studentBalanceMap.get(selectedStudent.id) || { debt: 0, credit: 0, estimatedLessons: 0 };
 
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 12 }}>
-              <div>
-                <h2 style={{ fontSize: 20, fontWeight: 800 }}>
-                  {selectedStudent.first_name} {selectedStudent.last_name}
-                </h2>
-                <div style={{ fontSize: 13, color: 'var(--ios-text-secondary)' }}>
-                  {selectedStudent.grade_level} • {selectedStudent.subject}
-                  {selectedStudent.birth_day && selectedStudent.birth_month && (
-                    <span style={{ color: 'var(--ios-purple)', marginLeft: 8 }}>
-                      • 🎂 {formatStudentBirthday(selectedStudent.birth_day, selectedStudent.birth_month)}
-                    </span>
-                  )}
+        return (
+          <div className="ios-modal-overlay" onClick={() => setSelectedStudent(null)}>
+            <div className="ios-modal-content" onClick={e => e.stopPropagation()}>
+              <div className="ios-modal-grabber" />
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 12 }}>
+                <div>
+                  <h2 style={{ fontSize: 20, fontWeight: 800 }}>
+                    {selectedStudent.first_name} {selectedStudent.last_name}
+                  </h2>
+                  <div style={{ fontSize: 13, color: 'var(--ios-text-secondary)' }}>
+                    {selectedStudent.grade_level} • {selectedStudent.subject}
+                    {selectedStudent.birth_day && selectedStudent.birth_month && (
+                      <span style={{ color: 'var(--ios-purple)', marginLeft: 8 }}>
+                        • 🎂 {formatStudentBirthday(selectedStudent.birth_day, selectedStudent.birth_month)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    onClick={() => openEditModal(selectedStudent)}
+                    className="ios-btn ios-btn-secondary"
+                    style={{ padding: '6px 12px', fontSize: 13, minHeight: 34 }}
+                  >
+                    <IconEdit size={14} /> Edytuj
+                  </button>
+                  <button
+                    onClick={() => openStudentPayModal(selectedStudent, 'wplata')}
+                    className="ios-btn ios-btn-success"
+                    style={{ padding: '6px 12px', fontSize: 13, minHeight: 34 }}
+                  >
+                    + Wpłata
+                  </button>
                 </div>
               </div>
 
-              <div style={{ display: 'flex', gap: 6 }}>
-                <button
-                  onClick={() => openEditModal(selectedStudent)}
-                  className="ios-btn ios-btn-secondary"
-                  style={{ padding: '6px 12px', fontSize: 13, minHeight: 34 }}
-                >
-                  <IconEdit size={14} /> Edytuj
-                </button>
-                <button
-                  onClick={() => {
-                    setPayAmountStr(Money.format(selectedStudent.default_rate, false));
-                    setShowPayModal(true);
-                  }}
-                  className="ios-btn ios-btn-success"
-                  style={{ padding: '6px 12px', fontSize: 13, minHeight: 34 }}
-                >
-                  + Wpłata
-                </button>
-              </div>
-            </div>
+              {/* Quick Contact Buttons */}
+              {selectedStudent.phone && (
+                <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+                  <a
+                    href={`tel:${selectedStudent.phone}`}
+                    className="ios-btn ios-btn-secondary"
+                    style={{ textDecoration: 'none', flex: 1, fontSize: 13, minHeight: 34 }}
+                  >
+                    <IconPhone size={14} /> Zadzwoń ({selectedStudent.phone})
+                  </a>
+                </div>
+              )}
 
-            {/* Quick Contact Buttons */}
-            {selectedStudent.phone && (
-              <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
-                <a
-                  href={`tel:${selectedStudent.phone}`}
-                  className="ios-btn ios-btn-secondary"
-                  style={{ textDecoration: 'none', flex: 1, fontSize: 13, minHeight: 34 }}
-                >
-                  <IconPhone size={14} /> Zadzwoń ({selectedStudent.phone})
-                </a>
-              </div>
-            )}
-
-            {/* Sub-tabs: Lekcje / Płatności / Statystyki */}
-            <div style={{ display: 'flex', borderBottom: '1px solid var(--ios-separator)', marginBottom: 12 }}>
-              {(['lessons', 'payments', 'stats'] as const).map(tab => (
-                <button
-                  key={tab}
-                  onClick={() => setStudentTab(tab)}
+              {/* Karta Saldo ucznia */}
+              {(selectedBal.credit > 0 || selectedBal.debt > 0) && (
+                <div
                   style={{
-                    flex: 1,
-                    padding: '8px 0',
-                    border: 'none',
-                    background: 'none',
-                    fontWeight: studentTab === tab ? 700 : 500,
-                    color: studentTab === tab ? 'var(--ios-blue)' : 'var(--ios-text-secondary)',
-                    borderBottom: studentTab === tab ? '2px solid var(--ios-blue)' : 'none',
-                    cursor: 'pointer',
-                    fontSize: 14
+                    borderRadius: 12,
+                    padding: 12,
+                    marginBottom: 14,
+                    background: selectedBal.credit > 0 ? 'rgba(52, 199, 89, 0.1)' : 'rgba(255, 59, 48, 0.08)',
+                    border: `1px solid ${selectedBal.credit > 0 ? 'rgba(52, 199, 89, 0.3)' : 'rgba(255, 59, 48, 0.25)'}`
                   }}
                 >
-                  {tab === 'lessons' ? 'Lekcje' : tab === 'payments' ? 'Płatności' : 'Statystyki'}
-                </button>
-              ))}
-            </div>
-
-            {/* Tab content: Lessons */}
-            {studentTab === 'lessons' && (
-              <div style={{ maxHeight: 220, overflowY: 'auto' }}>
-                {lessons
-                  .filter(l => l.student_id === selectedStudent.id)
-                  .sort((a, b) => b.start_at.localeCompare(a.start_at))
-                  .map(l => (
-                    <div
-                      key={l.id}
-                      style={{
-                        padding: '8px 0',
-                        borderBottom: '1px solid var(--ios-separator)',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        fontSize: 13
-                      }}
-                    >
-                      <div>
-                        <strong>{l.start_at.slice(0, 10)} {l.start_at.slice(11, 16)}</strong>
-                        <div style={{ color: 'var(--ios-text-secondary)' }}>{l.subject}</div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: selectedBal.credit > 0 ? 8 : 0 }}>
+                    <div>
+                      <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', color: 'var(--ios-text-secondary)' }}>
+                        Saldo ucznia
                       </div>
-                      <div style={{ textAlign: 'right' }}>
-                        <div>{Money.format(l.price_snapshot)}</div>
-                        <span className="ios-badge" style={{ fontSize: 10 }}>{l.status}</span>
+                      <div style={{ fontSize: 13, fontWeight: 600 }}>
+                        {selectedBal.credit > 0
+                          ? `Nadpłata na przyszłe lekcje${selectedBal.estimatedLessons > 0 ? ` (~${selectedBal.estimatedLessons} lekcji)` : ''}`
+                          : 'Zaległość do zapłaty'}
                       </div>
                     </div>
-                  ))}
-              </div>
-            )}
-
-            {/* Tab content: Payments */}
-            {studentTab === 'payments' && (
-              <div style={{ maxHeight: 220, overflowY: 'auto' }}>
-                {payments
-                  .filter(p => p.student_id === selectedStudent.id)
-                  .sort((a, b) => b.received_date.localeCompare(a.received_date))
-                  .map(p => (
                     <div
-                      key={p.id}
                       style={{
-                        padding: '8px 0',
-                        borderBottom: '1px solid var(--ios-separator)',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        fontSize: 13
+                        fontSize: 18,
+                        fontWeight: 800,
+                        color: selectedBal.credit > 0 ? 'var(--ios-green)' : 'var(--ios-red)'
                       }}
                     >
-                      <div>
-                        <strong>{p.received_date}</strong> • {p.method.toUpperCase()}
-                        <div style={{ color: 'var(--ios-text-secondary)' }}>{p.description}</div>
-                      </div>
-                      <div style={{ color: 'var(--ios-green)', fontWeight: 700 }}>
-                        +{Money.format(p.amount)}
-                      </div>
+                      {selectedBal.credit > 0 ? `+${Money.format(selectedBal.credit)}` : Money.format(selectedBal.debt)}
                     </div>
-                  ))}
+                  </div>
+
+                  {selectedBal.credit > 0 && (
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      {selectedBal.debt > 0 && (
+                        <button
+                          onClick={() => applyCreditToOpenCharges(selectedStudent.id)}
+                          className="ios-btn ios-btn-success"
+                          style={{ flex: 1, fontSize: 12, minHeight: 32, padding: '4px 8px' }}
+                        >
+                          Rozlicz zaległości
+                        </button>
+                      )}
+                      <button
+                        onClick={() => openStudentPayModal(selectedStudent, 'zwrot', selectedBal.credit, 'Zwrot nadpłaty')}
+                        className="ios-btn ios-btn-secondary"
+                        style={{ flex: 1, fontSize: 12, minHeight: 32, padding: '4px 8px', color: 'var(--ios-red)' }}
+                      >
+                        Zwrot nadpłaty
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Sub-tabs: Lekcje / Płatności / Statystyki */}
+              <div style={{ display: 'flex', borderBottom: '1px solid var(--ios-separator)', marginBottom: 12 }}>
+                {(['lessons', 'payments', 'stats'] as const).map(tab => (
+                  <button
+                    key={tab}
+                    onClick={() => setStudentTab(tab)}
+                    style={{
+                      flex: 1,
+                      padding: '8px 0',
+                      border: 'none',
+                      background: 'none',
+                      fontWeight: studentTab === tab ? 700 : 500,
+                      color: studentTab === tab ? 'var(--ios-blue)' : 'var(--ios-text-secondary)',
+                      borderBottom: studentTab === tab ? '2px solid var(--ios-blue)' : 'none',
+                      cursor: 'pointer',
+                      fontSize: 14
+                    }}
+                  >
+                    {tab === 'lessons' ? 'Lekcje' : tab === 'payments' ? 'Płatności' : 'Statystyki'}
+                  </button>
+                ))}
               </div>
-            )}
+
+              {/* Tab content: Lessons */}
+              {studentTab === 'lessons' && (
+                <div style={{ maxHeight: 220, overflowY: 'auto' }}>
+                  {lessons
+                    .filter(l => l.student_id === selectedStudent.id)
+                    .sort((a, b) => b.start_at.localeCompare(a.start_at))
+                    .map(l => (
+                      <div
+                        key={l.id}
+                        style={{
+                          padding: '8px 0',
+                          borderBottom: '1px solid var(--ios-separator)',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          fontSize: 13
+                        }}
+                      >
+                        <div>
+                          <strong>{l.start_at.slice(0, 10)} {l.start_at.slice(11, 16)}</strong>
+                          <div style={{ color: 'var(--ios-text-secondary)' }}>{l.subject}</div>
+                        </div>
+                        <div style={{ textAlign: 'right' }}>
+                          <div>{Money.format(l.price_snapshot)}</div>
+                          <span className="ios-badge" style={{ fontSize: 10 }}>{l.status}</span>
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              )}
+
+              {/* Tab content: Payments */}
+              {studentTab === 'payments' && (
+                <div style={{ maxHeight: 220, overflowY: 'auto' }}>
+                  {payments
+                    .filter(p => p.student_id === selectedStudent.id)
+                    .sort((a, b) => b.received_date.localeCompare(a.received_date) || b.created_at.localeCompare(a.created_at))
+                    .map(p => {
+                      const isRefund = p.payment_type === 'zwrot';
+                      return (
+                        <div
+                          key={p.id}
+                          style={{
+                            padding: '8px 0',
+                            borderBottom: '1px solid var(--ios-separator)',
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            fontSize: 13
+                          }}
+                        >
+                          <div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <strong>{p.received_date}</strong> • {p.method.toUpperCase()}
+                              {isRefund && (
+                                <span className="ios-badge ios-badge-red" style={{ fontSize: 9 }}>ZWROT</span>
+                              )}
+                            </div>
+                            <div style={{ color: 'var(--ios-text-secondary)' }}>{p.description}</div>
+                          </div>
+                          <div style={{ color: isRefund ? 'var(--ios-red)' : 'var(--ios-green)', fontWeight: 700 }}>
+                            {isRefund ? '-' : '+'}{Money.format(p.amount)}
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
 
             {/* Tab content: Stats */}
             {studentTab === 'stats' && (
@@ -490,10 +627,11 @@ export const StudentsView: React.FC = () => {
               >
                 Anonimizuj dane ucznia (RODO)
               </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Add Student Modal */}
       {showAddStudentModal && (
@@ -793,63 +931,169 @@ export const StudentsView: React.FC = () => {
         </div>
       )}
 
-      {/* Register Payment Modal */}
-      {showPayModal && selectedStudent && (
-        <div className="ios-modal-overlay" onClick={() => setShowPayModal(false)}>
-          <div className="ios-modal-content" onClick={e => e.stopPropagation()}>
-            <div className="ios-modal-grabber" />
-            <h3 style={{ fontSize: 18, fontWeight: 700, marginBottom: 8 }}>Zarejestruj wpłatę</h3>
-            <p style={{ fontSize: 13, color: 'var(--ios-text-secondary)', marginBottom: 12 }}>
-              Uczeń: <strong>{selectedStudent.first_name} {selectedStudent.last_name}</strong>
-            </p>
+      {/* Register Payment / Overpayment / Refund Modal */}
+      {showPayModal && selectedStudent && (() => {
+        const rate = selectedStudent.default_rate || 7000;
+        const availableCredit = studentBalanceMap.get(selectedStudent.id)?.credit || 0;
 
-            <form onSubmit={handlePaymentSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div>
-                <label style={{ fontSize: 12, fontWeight: 600 }}>Kwota (zł)</label>
-                <input
-                  type="text"
-                  required
-                  className="ios-input"
-                  value={payAmountStr}
-                  onChange={e => setPayAmountStr(e.target.value)}
-                />
-              </div>
+        return (
+          <div className="ios-modal-overlay" onClick={() => setShowPayModal(false)}>
+            <div className="ios-modal-content" onClick={e => e.stopPropagation()}>
+              <div className="ios-modal-grabber" />
+              <h3 style={{ fontSize: 18, fontWeight: 700, marginBottom: 4 }}>
+                {payType === 'zwrot' ? 'Zwrot nadpłaty' : 'Zarejestruj wpłatę'}
+              </h3>
+              <p style={{ fontSize: 13, color: 'var(--ios-text-secondary)', marginBottom: 12 }}>
+                Uczeń: <strong>{selectedStudent.first_name} {selectedStudent.last_name}</strong>
+                {availableCredit > 0 && ` • Nadpłata: ${Money.format(availableCredit)}`}
+              </p>
 
-              <div>
-                <label style={{ fontSize: 12, fontWeight: 600 }}>Metoda płatności</label>
-                <select
-                  className="ios-input"
-                  value={payMethod}
-                  onChange={e => setPayMethod(e.target.value as PaymentMethod)}
+              <form onSubmit={handlePaymentSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {/* Mode toggle: Wpłata / Zwrot */}
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPayType('wplata');
+                      setPayDesc('Wpłata z góry');
+                    }}
+                    className={`ios-btn ${payType === 'wplata' ? 'ios-btn-primary' : 'ios-btn-secondary'}`}
+                    style={{ fontSize: 12, minHeight: 32 }}
+                  >
+                    + Wpłata / z góry
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPayType('zwrot');
+                      setPayDesc('Zwrot nadpłaty');
+                      if (availableCredit > 0) {
+                        setPayAmountStr(Money.format(availableCredit, false));
+                      }
+                    }}
+                    className={`ios-btn ${payType === 'zwrot' ? 'ios-btn-danger' : 'ios-btn-secondary'}`}
+                    style={{ fontSize: 12, minHeight: 32 }}
+                  >
+                    − Zwrot nadpłaty
+                  </button>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  <div>
+                    <label style={{ fontSize: 12, fontWeight: 600 }}>Data (PIT)</label>
+                    <input
+                      type="date"
+                      className="ios-input"
+                      value={payDate}
+                      onChange={e => setPayDate(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label style={{ fontSize: 12, fontWeight: 600 }}>Kwota (zł)</label>
+                    <input
+                      type="text"
+                      required
+                      className="ios-input"
+                      value={payAmountStr}
+                      onChange={e => setPayAmountStr(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                {/* Quick amount buttons */}
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {payType === 'wplata' ? (
+                    <>
+                      {[1, 2, 4].map(cnt => (
+                        <button
+                          key={cnt}
+                          type="button"
+                          onClick={() => setPayAmountStr(Money.format(rate * cnt, false))}
+                          className="ios-btn ios-btn-secondary"
+                          style={{ padding: '4px 8px', fontSize: 11, minHeight: 28 }}
+                        >
+                          {cnt} {cnt === 1 ? 'lekcja' : 'lekcje'} ({Money.format(rate * cnt)})
+                        </button>
+                      ))}
+                    </>
+                  ) : (
+                    availableCredit > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setPayAmountStr(Money.format(availableCredit, false))}
+                        className="ios-btn ios-btn-secondary"
+                        style={{ padding: '4px 8px', fontSize: 11, minHeight: 28 }}
+                      >
+                        Cała nadpłata ({Money.format(availableCredit)})
+                      </button>
+                    )
+                  )}
+                </div>
+
+                <div>
+                  <label style={{ fontSize: 12, fontWeight: 600 }}>Metoda płatności</label>
+                  <select
+                    className="ios-input"
+                    value={payMethod}
+                    onChange={e => setPayMethod(e.target.value as PaymentMethod)}
+                  >
+                    <option value="blik">BLIK</option>
+                    <option value="przelew">Przelew bankowy</option>
+                    <option value="gotowka">Gotówka</option>
+                    <option value="inna">Inna</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label style={{ fontSize: 12, fontWeight: 600 }}>Tytuł / Opis</label>
+                  <input
+                    type="text"
+                    className="ios-input"
+                    value={payDesc}
+                    onChange={e => setPayDesc(e.target.value)}
+                  />
+                </div>
+
+                {payType === 'wplata' && payPreview ? (
+                  <div
+                    style={{
+                      background: 'var(--ios-bg)',
+                      borderRadius: 10,
+                      padding: 10,
+                      border: '1px solid var(--ios-border)',
+                      fontSize: 12
+                    }}
+                  >
+                    {payPreview.allocations.length > 0 && (
+                      <div style={{ marginBottom: payPreview.creditOverpayment > 0 ? 4 : 0 }}>
+                        Spłaci zaległości (FIFO): <strong>{Money.format(payPreview.allocatedTotal)}</strong>
+                      </div>
+                    )}
+                    {payPreview.creditOverpayment > 0 && (
+                      <div style={{ color: 'var(--ios-blue)', fontWeight: 600 }}>
+                        Zostanie jako nadpłata na przyszłe lekcje: +{Money.format(payPreview.creditOverpayment)}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 12, color: 'var(--ios-red)' }}>
+                    Zwrot pomniejszy nadpłatę ucznia (dostępne: {Money.format(availableCredit)}) i przychód PIT.
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  className={`ios-btn ${payType === 'zwrot' ? 'ios-btn-danger' : 'ios-btn-success'}`}
+                  style={{ marginTop: 6 }}
                 >
-                  <option value="blik">BLIK</option>
-                  <option value="przelew">Przelew bankowy</option>
-                  <option value="gotowka">Gotówka</option>
-                  <option value="inna">Inna</option>
-                </select>
-              </div>
-
-              <div>
-                <label style={{ fontSize: 12, fontWeight: 600 }}>Tytuł / Opis</label>
-                <input
-                  type="text"
-                  className="ios-input"
-                  value={payDesc}
-                  onChange={e => setPayDesc(e.target.value)}
-                />
-              </div>
-
-              <div style={{ fontSize: 12, color: 'var(--ios-text-secondary)' }}>
-                ℹ️ Wpłata zostanie automatycznie rozksięgowana metodą FIFO (od najstarszej nieopłaconej lekcji).
-              </div>
-
-              <button type="submit" className="ios-btn ios-btn-success" style={{ marginTop: 8 }}>
-                <IconCheck size={18} /> Zaksięguj wpłatę
-              </button>
-            </form>
+                  <IconCheck size={18} /> {payType === 'zwrot' ? 'Zaksięguj zwrot' : 'Zaksięguj wpłatę'}
+                </button>
+              </form>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };
