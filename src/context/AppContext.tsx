@@ -26,7 +26,13 @@ import { getWarsawDateStr } from '../domain/dateUtils';
 import { IDBManager } from '../db/idb';
 import { syncWithGas, testGasConnection, forcePushAllData, pullCleanFromGas as pullCleanFromGasSync, exportReportViaGas, syncLessonToCalendarViaGas, SyncResult } from '../db/sync';
 import { calculateQuarterLimitStatus, LimitStatus } from '../domain/limit';
-import { proposeFifoAllocation, proposeCreditAllocationForCharge, getChargesBalance } from '../domain/allocation';
+import {
+  proposeFifoAllocation,
+  proposeCreditAllocationForCharge,
+  getChargesBalance,
+  buildCancelPaymentPayload,
+  detectFinancialAnomalies
+} from '../domain/allocation';
 import { buildMonthlyReport, createSnapshotRecord } from '../domain/periods';
 import { buildCompleteAndPayPayload, buildLessonStatusChangePayload } from '../domain/lessonOps';
 
@@ -62,6 +68,7 @@ interface AppContextValue {
   limitStatus: LimitStatus;
   unconfirmedLessons: Lesson[];
   offlineQueueCount: number;
+  dataWarnings: string[];
 
   // Domain Operations
   completeAndPayLesson: (lessonId: UUID, method?: PaymentMethod) => Promise<void>;
@@ -75,6 +82,7 @@ interface AppContextValue {
   updateStudent: (student: Student) => Promise<void>;
   anonymizeStudent: (studentId: UUID) => Promise<void>;
   recordPayment: (payment: Partial<Payment>, autoAllocate?: boolean) => Promise<Payment>;
+  cancelPayment: (paymentId: UUID, reason?: string) => Promise<void>;
   closePeriod: (periodId: UUID) => Promise<void>;
   reopenPeriodCorrection: (periodId: UUID, reason: string) => Promise<void>;
   updateLegalParams: (params: LegalParams) => Promise<void>;
@@ -128,6 +136,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [settings, setSettings] = useState<Settings>({} as Settings);
   const [offlineQueue, setOfflineQueue] = useState<OfflineOperation[]>([]);
   const [rejectedOperations, setRejectedOperations] = useState<OfflineOperation[]>([]);
+  const [dataWarnings, setDataWarnings] = useState<string[]>([]);
 
   const [syncStatus, setSyncStatus] = useState<{ isSyncing: boolean; message: string; lastResult?: SyncResult }>({
     isSyncing: false,
@@ -154,76 +163,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const refreshFromIDB = useCallback(async () => {
     const data = await IDBManager.loadInitialState();
 
-    // Automatyczna deduplikacja omyłkowych podwójnych naliczeń za tę samą lekcję (z ochroną wpisów storno)
-    const reversedChargeIds = new Set(
-      data.charges.filter(c => c.reverses_charge_id).map(c => c.reverses_charge_id!)
-    );
-    const seenLessonCharges = new Set<string>();
-    const seenGenericCharges = new Set<string>();
-    const duplicateChargeIds: string[] = [];
-    const cleanCharges: Charge[] = [];
+    // Zachowujemy niemodyfikowalną historię finansową: nie kasujemy automatycznie żadnych
+    // wpisów charges ani payment_allocations (dwie identyczne lekcje tego samego dnia są legalne).
+    const cleanCharges = [...data.charges];
+    const cleanAllocations = [...data.payment_allocations];
 
-    for (const c of data.charges) {
-      const isStorno = c.amount <= 0 || !!c.reverses_charge_id;
-      const isReversed = reversedChargeIds.has(c.id);
-      const lessonKey = !isStorno && !isReversed && c.charge_type === 'lesson' && c.lesson_id
-        ? c.lesson_id
-        : null;
-      const genericKey = isStorno
-        ? `storno|${c.reverses_charge_id || c.id}`
-        : isReversed
-          ? `reversed|${c.id}`
-          : `${c.student_id}|${c.accrual_date}|${c.amount}|${c.description}`;
-
-      let isDuplicate = false;
-      if (lessonKey && seenLessonCharges.has(lessonKey)) {
-        isDuplicate = true;
-      } else if (seenGenericCharges.has(genericKey)) {
-        isDuplicate = true;
-      }
-
-      if (isDuplicate) {
-        duplicateChargeIds.push(c.id);
-      } else {
-        if (lessonKey) seenLessonCharges.add(lessonKey);
-        seenGenericCharges.add(genericKey);
-        cleanCharges.push(c);
-      }
-    }
-
-    if (duplicateChargeIds.length > 0) {
-      const db = await IDBManager.getDB();
-      for (const dupId of duplicateChargeIds) {
-        await IDBManager.delete('charges', dupId);
-      }
-      const allOps = await IDBManager.getAll<OfflineOperation>(db, 'offline_queue');
-      for (const op of allOps) {
-        if (op.table === 'charges' && duplicateChargeIds.includes(op.record?.id)) {
-          await IDBManager.delete('offline_queue', op.op_id);
-        }
-      }
-    }
-
-    // Usunięcie osieroconych alokacji płatności (brak odpowiadającej płatności w payments)
-    const paymentIds = new Set(data.payments.map(p => p.id));
-    const cleanAllocations: PaymentAllocation[] = [];
-    const orphanAllocIds: string[] = [];
-
-    for (const alloc of data.payment_allocations) {
-      if (paymentIds.has(alloc.payment_id)) {
-        cleanAllocations.push(alloc);
-      } else {
-        orphanAllocIds.push(alloc.id);
-      }
-    }
-
-    if (orphanAllocIds.length > 0) {
-      for (const oId of orphanAllocIds) {
-        await IDBManager.delete('payment_allocations', oId);
-      }
-    }
-
-    // Samonaprawa: odwołane lekcje (cancelled_student / cancelled_tutor) nie mogą tworzyć zaległości do opłaty
+    // Samonaprawa: odwołane lekcje (cancelled_student / cancelled_tutor) nie mogą utrzymywać aktywnych należności.
+    // Jeśli lekcja była wcześniej opłacona z nadpłaty, storno zwraca środki z powrotem do portfela ucznia.
     const cleanIncomeEntries = [...data.income_entries];
     const cancelledLessonIds = new Set(
       data.lessons
@@ -240,9 +186,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       for (const c of [...cleanCharges]) {
         if (!c.lesson_id || !cancelledLessonIds.has(c.lesson_id)) continue;
         if (c.amount <= 0 || activeReversedIds.has(c.id)) continue;
-
-        const hasAllocatedPayment = cleanAllocations.some(a => a.charge_id === c.id && a.amount > 0);
-        if (hasAllocatedPayment) continue;
 
         const stornoId = `storno-${c.id}`;
         if (!cleanCharges.some(sc => sc.id === stornoId)) {
@@ -268,10 +211,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         for (let idx = 0; idx < cleanIncomeEntries.length; idx++) {
           const inc = cleanIncomeEntries[idx];
           const matchesCharge = inc.charge_id === c.id || (!inc.charge_id && inc.lesson_id === c.lesson_id);
-          if (matchesCharge && (inc.amount_due > 0 || inc.status !== 'paid')) {
+          if (matchesCharge && (inc.amount_due > 0 || inc.amount_received > 0 || inc.status !== 'paid')) {
             const updatedInc: IncomeEntry = {
               ...inc,
               amount_due: 0,
+              amount_received: 0,
+              received_date: undefined,
               status: 'paid',
               version: inc.version + 1,
               updated_at: healNowIso
@@ -286,6 +231,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const db = await IDBManager.getDB();
     const freshOfflineQueue = await IDBManager.getAll<OfflineOperation>(db, 'offline_queue');
+
+    // Wykryj ewentualne niespójności wyłącznie do podglądu (bez usuwania danych)
+    const warnings = detectFinancialAnomalies(cleanCharges, data.payments, cleanAllocations);
 
     setStudents(data.students);
     setGuardians(data.guardians);
@@ -305,6 +253,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSettings(data.settings);
     setOfflineQueue(freshOfflineQueue);
     setRejectedOperations(data.rejected_operations || []);
+    setDataWarnings(warnings);
 
     if (data.settings.pin_enabled && data.settings.pin_hash) {
       setIsLocked(true);
@@ -504,10 +453,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const db = await IDBManager.getDB();
     const freshCharges = await IDBManager.getAll<Charge>(db, 'charges');
+    const freshPayments = await IDBManager.getAll<Payment>(db, 'payments');
     const freshAllocations = await IDBManager.getAll<PaymentAllocation>(db, 'payment_allocations');
     const freshIncome = await IDBManager.getAll<IncomeEntry>(db, 'income_entries');
 
-    // Compute all entities via pure domain function
+    // Compute all entities via pure domain function (consumes prepayment credit first)
     const payload = buildCompleteAndPayPayload(
       lesson,
       freshCharges,
@@ -516,7 +466,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       dateToday,
       nextIncomeNum,
       method,
-      nowIso
+      nowIso,
+      freshPayments
     );
 
     // Idempotency: jeśli lekcja była już opłacona, zaktualizuj jedynie status lekcji (jeśli nie był completed)
@@ -555,19 +506,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       queueOp('charges', 'insert', payload.newCharge);
     }
 
-    // 3. Payment
+    // 3. Prepayment Credit Allocations (consumed first)
+    for (const creditAlloc of payload.creditAllocations) {
+      dbOperations.push({ store: 'payment_allocations', action: 'put', item: creditAlloc });
+      queueOp('payment_allocations', 'insert', creditAlloc);
+    }
+
+    // 4. Remainder Payment (only if credit didn't cover 100%)
     if (payload.newPayment) {
       dbOperations.push({ store: 'payments', action: 'put', item: payload.newPayment });
       queueOp('payments', 'insert', payload.newPayment);
     }
 
-    // 4. Payment Allocation
+    // 5. Remainder Payment Allocation
     if (payload.newAllocation) {
       dbOperations.push({ store: 'payment_allocations', action: 'put', item: payload.newAllocation });
       queueOp('payment_allocations', 'insert', payload.newAllocation);
     }
 
-    // 5. Income Entry
+    // 6. Income Entry
     if (payload.newIncomeEntry) {
       dbOperations.push({ store: 'income_entries', action: 'put', item: payload.newIncomeEntry });
       queueOp('income_entries', 'insert', payload.newIncomeEntry);
@@ -587,8 +544,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (payload.newPayment) {
       setPayments(prev => [...prev, payload.newPayment!]);
     }
-    if (payload.newAllocation) {
-      setPaymentAllocations(prev => [...prev, payload.newAllocation!]);
+    const addedAllocs = [
+      ...payload.creditAllocations,
+      ...(payload.newAllocation ? [payload.newAllocation] : [])
+    ];
+    if (addedAllocs.length > 0) {
+      setPaymentAllocations(prev => [...prev, ...addedAllocs]);
     }
     if (payload.newIncomeEntry) {
       setIncomeEntries(prev => [...prev, payload.newIncomeEntry!]);
@@ -596,7 +557,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setIncomeEntries(prev => prev.map(e => e.id === payload.updatedIncomeEntry!.id ? payload.updatedIncomeEntry! : e));
     }
     setOfflineQueue(prev => [...prev, ...newQueueOps]);
-  }, [lessons, charges, paymentAllocations, incomeEntries, todayStr, assertNotClosedPeriod, getNextIncomeNumber]);
+  }, [lessons, todayStr, assertNotClosedPeriod, getNextIncomeNumber]);
 
   /**
    * Shared helper to derive and persist IncomeEntry for a charge given fresh allocations and payments.
@@ -766,11 +727,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const dateToday = todayStr;
     const lessonDate = lesson.start_at.slice(0, 10);
 
-    // Ensure lesson is completed and charge exists
+    // Ensure lesson is completed and charge exists (also uses prepayment credit first)
     if (lesson.status !== 'completed') {
       await completeAndPayLesson(lessonId, method);
       return;
     }
+
+    assertNotClosedPeriod(dateToday);
 
     const db = await IDBManager.getDB();
     const freshCharges = await IDBManager.getAll<Charge>(db, 'charges');
@@ -778,48 +741,83 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const freshAllocations = await IDBManager.getAll<PaymentAllocation>(db, 'payment_allocations');
     const freshIncome = await IDBManager.getAll<IncomeEntry>(db, 'income_entries');
 
-    const targetCharge = freshCharges.find(
+    let targetCharge = freshCharges.find(
       c => c.lesson_id === lesson.id &&
            c.charge_type === 'lesson' &&
            c.amount > 0 &&
            !freshCharges.some(sc => sc.reverses_charge_id === c.id)
     );
 
-    const validPaymentIds = new Set(freshPayments.map(p => p.id));
-    const existingAllocated = targetCharge
-      ? freshAllocations
-          .filter(a => a.charge_id === targetCharge.id && validPaymentIds.has(a.payment_id))
-          .reduce((sum, a) => sum + a.amount, 0)
-      : 0;
+    let workingCharges = freshCharges;
+    if (!targetCharge) {
+      assertNotClosedPeriod(lessonDate);
+      const createdCharge: Charge = {
+        id: generateUUID(),
+        student_id: lesson.student_id,
+        lesson_id: lesson.id,
+        amount: lesson.price_snapshot,
+        accrual_date: lessonDate,
+        charge_type: 'lesson',
+        description: `Lekcja: ${lesson.subject}`,
+        version: 1,
+        created_at: nowIso,
+        updated_at: nowIso
+      };
+      await commitChange('charges', 'insert', createdCharge);
+      setCharges(prev => [...prev, createdCharge]);
+      targetCharge = createdCharge;
+      workingCharges = [...freshCharges, createdCharge];
+    }
 
-    const amountToPay = targetCharge
-      ? Math.max(0, targetCharge.amount - existingAllocated)
-      : lesson.price_snapshot;
+    // Najpierw użyj dostępnej nadpłaty ucznia (FIFO)
+    const creditProposal = proposeCreditAllocationForCharge(
+      targetCharge,
+      freshPayments,
+      freshAllocations,
+      workingCharges
+    );
+
+    const amountToPay = creditProposal.remainingChargeAmount;
 
     // Ochrona przed zdublowaną wpłatą: jeśli należność jest już w pełni opłacona, nic nie rób
-    if (amountToPay <= 0) {
+    if (creditProposal.totalAllocatedFromCredit === 0 && amountToPay <= 0) {
       return;
     }
 
-    // Create Payment for the remaining amount only
-    const newPayment: Payment = {
-      id: generateUUID(),
-      student_id: lesson.student_id,
-      amount: amountToPay,
-      received_date: dateToday,
-      method,
-      description: `Płatność ${method.toUpperCase()} za lekcję z ${lessonDate}`,
-      payment_type: 'wplata',
-      version: 1,
-      created_at: nowIso,
-      updated_at: nowIso
-    };
-    await commitChange('payments', 'insert', newPayment);
-    setPayments(prev => [...prev, newPayment]);
+    const createdAllocations: PaymentAllocation[] = [];
+    for (const item of creditProposal.allocations) {
+      const creditAlloc: PaymentAllocation = {
+        id: generateUUID(),
+        payment_id: item.paymentId,
+        charge_id: targetCharge.id,
+        amount: item.amount,
+        version: 1,
+        created_at: nowIso,
+        updated_at: nowIso
+      };
+      await commitChange('payment_allocations', 'insert', creditAlloc);
+      createdAllocations.push(creditAlloc);
+    }
 
-    // Create Allocation
-    if (targetCharge) {
-      const newAlloc: PaymentAllocation = {
+    let currentPayments = freshPayments;
+    if (amountToPay > 0) {
+      const newPayment: Payment = {
+        id: generateUUID(),
+        student_id: lesson.student_id,
+        amount: amountToPay,
+        received_date: dateToday,
+        method,
+        description: `Płatność ${method.toUpperCase()} za lekcję z ${lessonDate}`,
+        payment_type: 'wplata',
+        version: 1,
+        created_at: nowIso,
+        updated_at: nowIso
+      };
+      await commitChange('payments', 'insert', newPayment);
+      setPayments(prev => [...prev, newPayment]);
+      currentPayments = [...freshPayments, newPayment];
+
+      const remainderAlloc: PaymentAllocation = {
         id: generateUUID(),
         payment_id: newPayment.id,
         charge_id: targetCharge.id,
@@ -828,14 +826,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         created_at: nowIso,
         updated_at: nowIso
       };
-      await commitChange('payment_allocations', 'insert', newAlloc);
-      setPaymentAllocations(prev => [...prev, newAlloc]);
-
-      const currentAllocs = [...freshAllocations, newAlloc];
-      const currentPayments = [...freshPayments, newPayment];
-      await syncIncomeForCharge(targetCharge, currentAllocs, currentPayments, freshIncome, nowIso);
+      await commitChange('payment_allocations', 'insert', remainderAlloc);
+      createdAllocations.push(remainderAlloc);
     }
-  }, [lessons, todayStr, completeAndPayLesson, commitChange, syncIncomeForCharge]);
+
+    if (createdAllocations.length > 0) {
+      setPaymentAllocations(prev => [...prev, ...createdAllocations]);
+    }
+
+    const currentAllocs = [...freshAllocations, ...createdAllocations];
+    await syncIncomeForCharge(targetCharge, currentAllocs, currentPayments, freshIncome, nowIso);
+  }, [lessons, todayStr, assertNotClosedPeriod, completeAndPayLesson, commitChange, syncIncomeForCharge]);
 
   const updateLessonStatus = useCallback(async (lessonId: UUID, status: Lesson['status'], note?: string) => {
     const lesson = lessons.find(l => l.id === lessonId);
@@ -853,12 +854,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const year = Number(lessonDate.slice(0, 4));
     const nextIncomeNum = getNextIncomeNumber(year);
 
+    const db = await IDBManager.getDB();
+    const freshCharges = await IDBManager.getAll<Charge>(db, 'charges');
+    const freshAllocations = await IDBManager.getAll<PaymentAllocation>(db, 'payment_allocations');
+    const freshIncome = await IDBManager.getAll<IncomeEntry>(db, 'income_entries');
+
     const payload = buildLessonStatusChangePayload(
       lesson,
       status,
-      charges,
-      paymentAllocations,
-      incomeEntries,
+      freshCharges,
+      freshAllocations,
+      freshIncome,
       {
         note,
         nowIso,
@@ -1333,10 +1339,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [settings, refreshFromIDB]);
 
   const deleteCharge = useCallback(async (chargeId: UUID) => {
-    const target = charges.find(c => c.id === chargeId);
+    const db = await IDBManager.getDB();
+    const freshCharges = await IDBManager.getAll<Charge>(db, 'charges');
+    const freshIncome = await IDBManager.getAll<IncomeEntry>(db, 'income_entries');
+
+    const target = freshCharges.find(c => c.id === chargeId);
     if (!target || target.amount <= 0) return;
 
-    const alreadyStorned = charges.some(sc => sc.reverses_charge_id === target.id);
+    assertNotClosedPeriod(target.accrual_date);
+
+    const alreadyStorned = freshCharges.some(sc => sc.reverses_charge_id === target.id);
     if (alreadyStorned) return;
 
     const nowIso = new Date().toISOString();
@@ -1357,15 +1369,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await commitChange('charges', 'insert', stornoCharge);
     setCharges(prev => [...prev, stornoCharge]);
 
-    const matchingIncomes = incomeEntries.filter(
+    // Wyzeruj powiązany wpis w ewidencji (niezależnie od wcześniejszych alokacji - środki wracają do nadpłaty ucznia)
+    const matchingIncomes = freshIncome.filter(
       e => (e.charge_id === target.id || (!e.charge_id && target.lesson_id && e.lesson_id === target.lesson_id)) &&
-           e.amount_received === 0 &&
-           (e.amount_due > 0 || e.status !== 'paid')
+           (e.amount_due > 0 || e.amount_received > 0 || e.status !== 'paid')
     );
     for (const inc of matchingIncomes) {
       const updatedInc: IncomeEntry = {
         ...inc,
         amount_due: 0,
+        amount_received: 0,
+        received_date: undefined,
         status: 'paid',
         version: inc.version + 1,
         updated_at: nowIso
@@ -1373,7 +1387,45 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       await commitChange('income_entries', 'update', updatedInc);
       setIncomeEntries(prev => prev.map(e => e.id === updatedInc.id ? updatedInc : e));
     }
-  }, [charges, incomeEntries, commitChange]);
+  }, [assertNotClosedPeriod, commitChange]);
+
+  /**
+   * Anuluje (stornuje) omyłkową wpłatę poprzez dodanie wpisu 'storno' i aktualizację ewidencji.
+   */
+  const cancelPayment = useCallback(async (paymentId: UUID, reason = 'Błędna wpłata') => {
+    const db = await IDBManager.getDB();
+    const freshPayments = await IDBManager.getAll<Payment>(db, 'payments');
+    const freshAllocations = await IDBManager.getAll<PaymentAllocation>(db, 'payment_allocations');
+    const freshCharges = await IDBManager.getAll<Charge>(db, 'charges');
+    const freshIncome = await IDBManager.getAll<IncomeEntry>(db, 'income_entries');
+
+    const originalPayment = freshPayments.find(p => p.id === paymentId);
+    if (!originalPayment) throw new Error('Nie znaleziono wskazanej wpłaty.');
+
+    assertNotClosedPeriod(originalPayment.received_date);
+
+    const nowIso = new Date().toISOString();
+    const { stornoPayment } = buildCancelPaymentPayload(originalPayment, freshPayments, reason, nowIso);
+
+    await commitChange('payments', 'insert', stornoPayment);
+    setPayments(prev => [...prev, stornoPayment]);
+
+    const updatedPayments = [...freshPayments, stornoPayment];
+    const affectedChargeIds = new Set(
+      freshAllocations.filter(a => a.payment_id === originalPayment.id).map(a => a.charge_id)
+    );
+
+    const workingIncome = [...freshIncome];
+    for (const chId of affectedChargeIds) {
+      const ch = freshCharges.find(c => c.id === chId);
+      if (ch && ch.amount > 0 && !freshCharges.some(sc => sc.reverses_charge_id === ch.id)) {
+        const updatedInc = await syncIncomeForCharge(ch, freshAllocations, updatedPayments, workingIncome, nowIso);
+        const idx = workingIncome.findIndex(e => e.id === updatedInc.id);
+        if (idx >= 0) workingIncome[idx] = updatedInc;
+        else workingIncome.push(updatedInc);
+      }
+    }
+  }, [assertNotClosedPeriod, commitChange, syncIncomeForCharge]);
 
   const testConnection = useCallback(async (url: string, token: string) => {
     return await testGasConnection(url, token);
@@ -1479,6 +1531,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     unconfirmedLessons,
     offlineQueueCount: offlineQueue.length,
     rejectedOperationsCount: rejectedOperations.length,
+    dataWarnings,
     completeAndPayLesson,
     markLessonCompleted,
     recordLessonPayment,
@@ -1490,6 +1543,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     updateStudent,
     anonymizeStudent,
     recordPayment,
+    cancelPayment,
     closePeriod,
     reopenPeriodCorrection,
     updateLegalParams,
@@ -1538,6 +1592,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     activeLegalParam,
     limitStatus,
     unconfirmedLessons,
+    dataWarnings,
     completeAndPayLesson,
     markLessonCompleted,
     recordLessonPayment,
@@ -1549,6 +1604,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     updateStudent,
     anonymizeStudent,
     recordPayment,
+    cancelPayment,
     closePeriod,
     reopenPeriodCorrection,
     updateLegalParams,

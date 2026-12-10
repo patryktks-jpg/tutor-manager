@@ -5,12 +5,15 @@ import { Lesson, UUID } from '../../domain/types';
 import { findLessonConflicts } from '../../domain/series';
 import { getAvailableCreditPayments } from '../../domain/allocation';
 import { getWarsawDateStr } from '../../domain/dateUtils';
-import { IconAlertTriangle, IconCheck, IconPlus, IconX, IconRefresh } from '../common/Icons';
+import { matchesStudentQuery } from '../../domain/studentSearch';
+import { IconAlertTriangle, IconCheck, IconPlus, IconX, IconRefresh, IconSearch } from '../common/Icons';
+import { StudentCombobox } from '../common/StudentCombobox';
 
 export const CalendarView: React.FC = () => {
   const {
     lessons,
     students,
+    guardians,
     charges,
     payments,
     paymentAllocations,
@@ -21,6 +24,7 @@ export const CalendarView: React.FC = () => {
     syncLessonCalendar
   } = useApp();
   const [viewMode, setViewMode] = useState<'day' | 'week' | 'month'>('week');
+  const [studentSearch, setStudentSearch] = useState('');
 
   // Selected date reference
   const [currentDate, setCurrentDate] = useState(() => new Date());
@@ -29,12 +33,21 @@ export const CalendarView: React.FC = () => {
   const [showRescheduleModal, setShowRescheduleModal] = useState(false);
   const [newRescheduleTime, setNewRescheduleTime] = useState('');
 
-  // New lesson form state
-  const [newStudentId, setNewStudentId] = useState<UUID>(students[0]?.id || '');
+  // New lesson form state (start without forcing first student)
+  const [newStudentId, setNewStudentId] = useState<UUID>('');
   const [newDate, setNewDate] = useState(() => getWarsawDateStr());
   const [newTime, setNewTime] = useState('16:00');
   const [newDuration, setNewDuration] = useState(60);
   const [newSubject, setNewSubject] = useState('Matematyka');
+
+  const matchingStudentIds = useMemo(() => {
+    if (!studentSearch.trim()) return null;
+    return new Set(
+      students
+        .filter(s => matchesStudentQuery(s, guardians, studentSearch))
+        .map(s => s.id)
+    );
+  }, [students, guardians, studentSearch]);
 
   const formattedHeader = useMemo(() => {
     return currentDate.toLocaleDateString('pl-PL', { month: 'long', year: 'numeric' });
@@ -70,6 +83,10 @@ export const CalendarView: React.FC = () => {
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!newStudentId) {
+      alert('Wybierz ucznia z listy.');
+      return;
+    }
     const student = students.find(s => s.id === newStudentId);
     const created = await createLesson({
       student_id: newStudentId,
@@ -246,6 +263,40 @@ export const CalendarView: React.FC = () => {
         </button>
       )}
 
+      {/* Student search filter in Calendar (Issue #8) */}
+      <div style={{ position: 'relative', marginBottom: 12, display: 'flex', alignItems: 'center' }}>
+        <span style={{ position: 'absolute', left: 10, color: 'var(--ios-text-secondary)', pointerEvents: 'none', display: 'flex' }}>
+          <IconSearch size={15} />
+        </span>
+        <input
+          type="text"
+          className="ios-input"
+          placeholder="Filtruj grafik po uczniu, rodzicu lub telefonie..."
+          style={{ paddingLeft: 32, paddingRight: studentSearch ? 34 : 10, minHeight: 36, fontSize: 14 }}
+          value={studentSearch}
+          onChange={e => setStudentSearch(e.target.value)}
+        />
+        {studentSearch && (
+          <button
+            type="button"
+            aria-label="Wyczyść filtr w grafiku"
+            onClick={() => setStudentSearch('')}
+            style={{
+              position: 'absolute',
+              right: 8,
+              border: 'none',
+              background: 'none',
+              color: 'var(--ios-text-secondary)',
+              cursor: 'pointer',
+              display: 'flex',
+              padding: 4
+            }}
+          >
+            <IconX size={15} />
+          </button>
+        )}
+      </div>
+
       {/* Week View Grid */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         {weekDays.map(dayDate => {
@@ -253,7 +304,10 @@ export const CalendarView: React.FC = () => {
           const isToday = dayDateStr === todayStr;
 
           const dayLessons = lessons
-            .filter(l => l.start_at.slice(0, 10) === dayDateStr)
+            .filter(
+              l => l.start_at.slice(0, 10) === dayDateStr &&
+                   (!matchingStudentIds || matchingStudentIds.has(l.student_id))
+            )
             .sort((a, b) => a.start_at.localeCompare(b.start_at));
 
           const dayName = dayDate.toLocaleDateString('pl-PL', { weekday: 'short', day: 'numeric' });
@@ -377,22 +431,17 @@ export const CalendarView: React.FC = () => {
             <form onSubmit={handleCreateSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div>
                 <label style={{ fontSize: 13, fontWeight: 600, display: 'block', marginBottom: 4 }}>Uczeń</label>
-                <select
-                  className="ios-input"
+                <StudentCombobox
+                  students={students}
+                  guardians={guardians}
                   value={newStudentId}
-                  onChange={e => {
-                    setNewStudentId(e.target.value);
-                    const s = students.find(st => st.id === e.target.value);
+                  placeholder="Wyszukaj ucznia, rodzica lub telefon..."
+                  onChange={nextId => {
+                    setNewStudentId(nextId);
+                    const s = students.find(st => st.id === nextId);
                     if (s) setNewSubject(s.subject);
                   }}
-                  required
-                >
-                  {students.map(s => (
-                    <option key={s.id} value={s.id}>
-                      {s.first_name} {s.last_name} ({Money.format(s.default_rate)})
-                    </option>
-                  ))}
-                </select>
+                />
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>

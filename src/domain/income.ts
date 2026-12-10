@@ -1,5 +1,6 @@
 import { Charge, Payment, PaymentAllocation, IncomeEntry, PaymentMethod } from './types';
 import { generateUUID } from './crypto';
+import { getActiveIncomingPaymentIds } from './allocation';
 
 export interface DeriveIncomeParams {
   charge: Charge;
@@ -24,14 +25,15 @@ export interface DeriveIncomeParams {
 export function deriveIncomeEntry(params: DeriveIncomeParams): IncomeEntry {
   const { charge, allocations, payments, existingEntry, number, nowIso = new Date().toISOString() } = params;
 
-  // Find all allocations specifically linked to this charge
-  const chargeAllocs = allocations.filter(a => a.charge_id === charge.id);
+  // Find all allocations specifically linked to active (non-reversed) payments for this charge
+  const activePaymentIds = getActiveIncomingPaymentIds(payments);
+  const chargeAllocs = allocations.filter(a => a.charge_id === charge.id && activePaymentIds.has(a.payment_id));
   const totalReceived = chargeAllocs.reduce((sum, a) => sum + a.amount, 0);
 
-  // Find corresponding payments
+  // Find corresponding active payments
   const matchedPayments: Payment[] = [];
   for (const alloc of chargeAllocs) {
-    const p = payments.find(pay => pay.id === alloc.payment_id);
+    const p = payments.find(pay => pay.id === alloc.payment_id && activePaymentIds.has(pay.id));
     if (p) matchedPayments.push(p);
   }
 

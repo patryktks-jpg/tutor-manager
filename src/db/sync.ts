@@ -401,9 +401,31 @@ export async function forcePushAllData(
   }
 }
 
+export const PRE_CLEAN_BACKUP_KEY = 'tutor_manager_pre_clean_backup';
+
+export function getLastPreCleanBackup(): { createdAt: string; json: string } | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(PRE_CLEAN_BACKUP_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.json === 'string') {
+      return {
+        createdAt: String(parsed.createdAt || ''),
+        json: parsed.json
+      };
+    }
+    return { createdAt: '', json: raw };
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Pobiera czyste dane bezpośrednio z Arkusza Google, usuwając lokalne ewentualne duplikaty.
- * Gwarantuje, że stan aplikacji w telefonie jest dokładnie taki sam jak w Arkuszu Google.
+ * Pobiera czyste dane bezpośrednio z Arkusza Google.
+ * Bezpieczeństwo:
+ * 1. Najpierw wysyła oczekujące zmiany z kolejki offline (i blokuje czyszczenie w razie błędu/odrzucenia).
+ * 2. Przed wyczyszczeniem lokalnych tabel zapisuje automatyczną kopię zapasową w localStorage.
  */
 export async function pullCleanFromGas(
   settings: Settings,
@@ -416,14 +438,65 @@ export async function pullCleanFromGas(
     return { success: false, pushedCount: 0, pulledCount: 0, rejectedCount: 0, message: 'Brak skonfigurowanego URL Arkusza Google.' };
   }
 
+  let pushedBeforePull = 0;
+
   try {
+    const db = await IDBManager.getDB();
+    const queueBefore = await IDBManager.getAll<OfflineOperation>(db, 'offline_queue');
+    const rejectedBefore = await IDBManager.getAll<OfflineOperation>(db, 'rejected_operations');
+
+    if (queueBefore.length > 0) {
+      onProgress?.(`Wysyłanie ${queueBefore.length} oczekujących zmian przed pobraniem czystych danych...`);
+      const pushStage = await syncWithGas(settings, onProgress);
+      pushedBeforePull = pushStage.pushedCount;
+
+      const dbAfterPush = await IDBManager.getDB();
+      const remainingQueue = await IDBManager.getAll<OfflineOperation>(dbAfterPush, 'offline_queue');
+      const rejectedAfter = await IDBManager.getAll<OfflineOperation>(dbAfterPush, 'rejected_operations');
+      const newlyRejectedCount = Math.max(0, rejectedAfter.length - rejectedBefore.length);
+
+      if (!pushStage.success || remainingQueue.length > 0) {
+        return {
+          success: false,
+          pushedCount: pushedBeforePull,
+          pulledCount: 0,
+          rejectedCount: newlyRejectedCount,
+          message: `Zablokowano czyszczenie: w kolejce pozostało ${remainingQueue.length} niewysłanych zmian (${pushStage.message}). Zsynchronizuj najpierw online.`
+        };
+      }
+
+      if (newlyRejectedCount > 0) {
+        return {
+          success: false,
+          pushedCount: pushedBeforePull,
+          pulledCount: 0,
+          rejectedCount: newlyRejectedCount,
+          message: `Zablokowano czyszczenie: ${newlyRejectedCount} operacji zostało odrzuconych przez Arkusz. Sprawdź listę odrzuconych operacji w Ustawieniach.`
+        };
+      }
+    }
+
+    // Zapisz automatyczną kopię zapasową przed wyczyszczeniem lokalnych tabel
+    onProgress?.('Tworzenie automatycznej kopii zapasowej...');
+    try {
+      const backupJson = await IDBManager.exportBackupJSON();
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(
+          PRE_CLEAN_BACKUP_KEY,
+          JSON.stringify({ createdAt: new Date().toISOString(), json: backupJson })
+        );
+      }
+    } catch (backupErr) {
+      console.warn('Nie udało się zapisać automatycznej kopii w localStorage:', backupErr);
+    }
+
     onProgress?.('Pobieranie czystych danych z Arkusza Google...');
     const pullUrl = `${url}?action=pull&since=1970-01-01T00:00:00Z&token=${encodeURIComponent(token || '')}`;
     const pullRes = await fetch(pullUrl, { method: 'GET' });
     const pullJson = await pullRes.json();
 
     if (pullJson.status === 'ok' && pullJson.data) {
-      const db = await IDBManager.getDB();
+      const dbWrite = await IDBManager.getDB();
       const tablesToClean = [
         'charges',
         'payments',
@@ -437,7 +510,7 @@ export async function pullCleanFromGas(
 
       for (const table of tablesToClean) {
         // Clear local store
-        const clearTx = db.transaction(table, 'readwrite');
+        const clearTx = dbWrite.transaction(table, 'readwrite');
         clearTx.objectStore(table).clear();
         await new Promise((resolve, reject) => {
           clearTx.oncomplete = () => resolve(true);
@@ -448,7 +521,7 @@ export async function pullCleanFromGas(
         const rows = pullJson.data[table];
         if (Array.isArray(rows) && rows.length > 0) {
           const dedupedRows = deduplicateRowsById(rows);
-          const writeTx = db.transaction(table, 'readwrite');
+          const writeTx = dbWrite.transaction(table, 'readwrite');
           const store = writeTx.objectStore(table);
           for (const row of dedupedRows) {
             store.put(row);
@@ -460,26 +533,18 @@ export async function pullCleanFromGas(
         }
       }
 
-      // Clear offline queue
-      const qTx = db.transaction('offline_queue', 'readwrite');
-      qTx.objectStore('offline_queue').clear();
-      await new Promise((resolve, reject) => {
-        qTx.oncomplete = () => resolve(true);
-        qTx.onerror = () => reject(qTx.error);
-      });
-
       return {
         success: true,
-        pushedCount: 0,
+        pushedCount: pushedBeforePull,
         pulledCount: 1,
         rejectedCount: 0,
-        message: 'Baza danych została zsynchronizowana z Arkuszem Google! Lokalne duplikaty usunięte.'
+        message: 'Baza danych została odświeżona z Arkusza Google! Zapisano lokalną kopię zapasową sprzed aktualizacji.'
       };
     }
 
     return {
       success: false,
-      pushedCount: 0,
+      pushedCount: pushedBeforePull,
       pulledCount: 0,
       rejectedCount: 0,
       message: pullJson.message || 'Błąd pobierania danych'
@@ -487,7 +552,7 @@ export async function pullCleanFromGas(
   } catch (err: any) {
     return {
       success: false,
-      pushedCount: 0,
+      pushedCount: pushedBeforePull,
       pulledCount: 0,
       rejectedCount: 0,
       message: `Błąd sieci: ${err.message}`

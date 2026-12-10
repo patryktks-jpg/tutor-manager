@@ -12,7 +12,7 @@ export type PaymentMethod = 'gotowka' | 'przelew' | 'blik' | 'inna';
 
 export type ChargeType = 'lesson' | 'package' | 'paid_cancellation' | 'correction';
 
-export type PaymentType = 'wplata' | 'zwrot';
+export type PaymentType = 'wplata' | 'zwrot' | 'storno';
 
 export type LessonLocation = 'student_home' | 'online' | 'tutor_home';
 
@@ -137,6 +137,7 @@ export interface Payment {
   method: PaymentMethod;
   description: string;
   payment_type: PaymentType;
+  reverses_payment_id?: UUID;    // link to cancelled/reversed wplata when payment_type === 'storno'
   version: number;
   created_at: string;
   updated_at: string;

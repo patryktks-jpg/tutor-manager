@@ -1,6 +1,46 @@
 import { Charge, Lesson, Payment, PaymentAllocation, UUID } from './types';
 import { Money } from './money';
 import { getQuarterForDate } from './limit';
+import { generateUUID } from './crypto';
+
+const STORNO_REF_REGEX = /\[ref:([^\]]+)\]/;
+
+/**
+ * Extracts the original wplata Payment ID from a 'storno' payment,
+ * checking reverses_payment_id first and falling back to [ref:<id>] in description.
+ */
+export function getReversedPaymentId(payment: Payment): UUID | undefined {
+  if (payment.payment_type !== 'storno') return undefined;
+  if (payment.reverses_payment_id) return payment.reverses_payment_id;
+  const match = payment.description?.match(STORNO_REF_REGEX);
+  return match ? match[1] : undefined;
+}
+
+/**
+ * Returns IDs of all 'wplata' payments that have been cancelled by a 'storno' payment.
+ */
+export function getReversedPaymentIds(payments: Payment[]): Set<UUID> {
+  const reversed = new Set<UUID>();
+  for (const p of payments) {
+    const revId = getReversedPaymentId(p);
+    if (revId) reversed.add(revId);
+  }
+  return reversed;
+}
+
+/**
+ * Returns IDs of active incoming payments ('wplata' not reversed by a 'storno').
+ */
+export function getActiveIncomingPaymentIds(payments: Payment[]): Set<UUID> {
+  const reversed = getReversedPaymentIds(payments);
+  const active = new Set<UUID>();
+  for (const p of payments) {
+    if (p.payment_type === 'wplata' && !reversed.has(p.id)) {
+      active.add(p.id);
+    }
+  }
+  return active;
+}
 
 export interface ChargeBalance {
   charge: Charge;
@@ -57,7 +97,7 @@ export function getChargesBalance(
     }
   }
 
-  const validPaymentIds = payments ? new Set(payments.map(p => p.id)) : null;
+  const validPaymentIds = payments ? getActiveIncomingPaymentIds(payments) : null;
 
   for (const alloc of allocations) {
     if (validPaymentIds && !validPaymentIds.has(alloc.payment_id)) {
@@ -185,12 +225,18 @@ export function getAvailableCreditPayments(
       .map(c => c.id)
   );
 
+  const reversedPaymentIds = getReversedPaymentIds(payments);
+
   const studentIncoming = payments
-    .filter(p => p.student_id === studentId && p.payment_type === 'wplata')
+    .filter(p => p.student_id === studentId && p.payment_type === 'wplata' && !reversedPaymentIds.has(p.id))
     .sort((a, b) => a.received_date.localeCompare(b.received_date) || a.created_at.localeCompare(b.created_at));
 
+  // Subtract actual refunds ('zwrot') and any unmatched/orphan 'storno' without a linked original payment
   let remainingRefunds = payments
-    .filter(p => p.student_id === studentId && p.payment_type === 'zwrot')
+    .filter(
+      p => p.student_id === studentId &&
+           (p.payment_type === 'zwrot' || (p.payment_type === 'storno' && !getReversedPaymentId(p)))
+    )
     .reduce((sum, p) => sum + p.amount, 0);
 
   const creditPayments: CreditPaymentSlice[] = [];
@@ -229,7 +275,7 @@ export function proposeCreditAllocationForCharge(
   allocations: PaymentAllocation[],
   charges: Charge[]
 ): CreditAllocationProposal {
-  const validPaymentIds = new Set(payments.map(p => p.id));
+  const validPaymentIds = getActiveIncomingPaymentIds(payments);
   const alreadyAllocated = allocations
     .filter(a => a.charge_id === targetCharge.id && validPaymentIds.has(a.payment_id))
     .reduce((sum, a) => sum + a.amount, 0);
@@ -305,4 +351,84 @@ export function getStudentFinancialSummary(
     creditBalance,
     unpaidChargesCount: 0 // can be enriched by caller
   };
+}
+
+/**
+ * Pure domain helper to build an immutable 'storno' payment cancelling a mistaken 'wplata'.
+ * Preserves original received_date and method so reports/PIT cashflow net cleanly to zero.
+ */
+export function buildCancelPaymentPayload(
+  originalPayment: Payment,
+  existingPayments: Payment[],
+  reason: string = 'Błędna wpłata',
+  nowIso: string = new Date().toISOString()
+): { stornoPayment: Payment } {
+  if (originalPayment.payment_type !== 'wplata') {
+    throw new Error('Można anulować (wystornować) wyłącznie wpłatę.');
+  }
+  const reversedIds = getReversedPaymentIds(existingPayments);
+  if (reversedIds.has(originalPayment.id)) {
+    throw new Error('Ta wpłata została już wcześniej anulowana.');
+  }
+
+  const cleanReason = reason.trim() || 'Błędna wpłata';
+  const stornoPayment: Payment = {
+    id: generateUUID(),
+    student_id: originalPayment.student_id,
+    amount: originalPayment.amount,
+    received_date: originalPayment.received_date,
+    method: originalPayment.method,
+    description: `Anulowanie wpłaty (${cleanReason}) [ref:${originalPayment.id}]`,
+    payment_type: 'storno',
+    reverses_payment_id: originalPayment.id,
+    version: 1,
+    created_at: nowIso,
+    updated_at: nowIso
+  };
+
+  return { stornoPayment };
+}
+
+/**
+ * Read-only integrity check that detects anomalies WITHOUT deleting any records.
+ * Compares lesson charges strictly by lesson_id (allowing multiple identical lessons on the same day).
+ */
+export function detectFinancialAnomalies(
+  charges: Charge[],
+  payments: Payment[],
+  allocations: PaymentAllocation[]
+): string[] {
+  const warnings: string[] = [];
+
+  const stornedChargeIds = new Set(
+    charges.filter(c => c.reverses_charge_id).map(c => c.reverses_charge_id!)
+  );
+
+  // 1. Detect multiple active positive 'lesson' charges for the SAME lesson_id
+  const lessonChargeCounts = new Map<UUID, number>();
+  for (const c of charges) {
+    if (c.amount > 0 && !c.reverses_charge_id && !stornedChargeIds.has(c.id) && c.charge_type === 'lesson' && c.lesson_id) {
+      lessonChargeCounts.set(c.lesson_id, (lessonChargeCounts.get(c.lesson_id) || 0) + 1);
+    }
+  }
+  for (const [lessonId, count] of lessonChargeCounts.entries()) {
+    if (count > 1) {
+      warnings.push(`Wykryto ${count} aktywne naliczenia dla jednej lekcji (ID: ${lessonId.slice(0, 8)}). Sprawdź w Finansach lub wystornuj nadmiarowe.`);
+    }
+  }
+
+  // 2. Detect orphaned allocations without deleting them
+  const paymentIds = new Set(payments.map(p => p.id));
+  const chargeIds = new Set(charges.map(c => c.id));
+  let orphanCount = 0;
+  for (const a of allocations) {
+    if (!paymentIds.has(a.payment_id) || !chargeIds.has(a.charge_id)) {
+      orphanCount++;
+    }
+  }
+  if (orphanCount > 0) {
+    warnings.push(`Wykryto ${orphanCount} powiązań płatności bez dopasowanej wpłaty lub należności (ignorowane w saldach).`);
+  }
+
+  return warnings;
 }

@@ -6,8 +6,10 @@ import {
   getStudentFinancialSummary,
   getAvailableCreditPayments,
   getChargesBalance,
-  proposeFifoAllocation
+  proposeFifoAllocation,
+  getReversedPaymentIds
 } from '../../domain/allocation';
+import { matchesStudentQuery } from '../../domain/studentSearch';
 import { IconCheck, IconPhone, IconPlus, IconEdit } from '../common/Icons';
 
 export const POLISH_MONTHS = [
@@ -44,6 +46,7 @@ export const StudentsView: React.FC = () => {
     updateStudent,
     anonymizeStudent,
     recordPayment,
+    cancelPayment,
     applyCreditToOpenCharges
   } = useApp();
 
@@ -97,10 +100,24 @@ export const StudentsView: React.FC = () => {
     setShowEditStudentModal(true);
   };
 
+  const parsedNewRate = useMemo(
+    () => Money.tryParse(newRateStr, { allowEmpty: true, allowNegative: false }),
+    [newRateStr]
+  );
+
+  const parsedEditRate = useMemo(
+    () => Money.tryParse(editRateStr, { allowEmpty: true, allowNegative: false }),
+    [editRateStr]
+  );
+
   const handleEditStudentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedStudent) return;
-    const rateGrosze = Money.parse(editRateStr);
+    if (!parsedEditRate.ok || parsedEditRate.grosze <= 0) {
+      alert(parsedEditRate.error || 'Podaj prawidłową stawkę (większą od zera).');
+      return;
+    }
+    const rateGrosze = parsedEditRate.grosze;
     const updated: Student = {
       ...selectedStudent,
       first_name: editFirstName.trim(),
@@ -126,6 +143,12 @@ export const StudentsView: React.FC = () => {
   const [payDesc, setPayDesc] = useState('Wpłata za lekcje');
   const [payType, setPayType] = useState<PaymentType>('wplata');
   const [payDate, setPayDate] = useState(todayStr);
+
+  const parsedPayAmount = useMemo(
+    () => Money.tryParse(payAmountStr, { allowEmpty: true, allowNegative: false }),
+    [payAmountStr]
+  );
+  const reversedPaymentIds = useMemo(() => getReversedPaymentIds(payments), [payments]);
 
   // Per-student exact unpaid debt + available credit balance
   const studentBalanceMap = useMemo(() => {
@@ -169,23 +192,18 @@ export const StudentsView: React.FC = () => {
   // Live FIFO + overpayment preview for the selected student's modal
   const payPreview = useMemo(() => {
     if (!selectedStudent || payType !== 'wplata') return null;
-    const amountGrosze = Money.parse(payAmountStr || '0');
-    if (amountGrosze <= 0) return null;
+    if (!parsedPayAmount.ok || parsedPayAmount.grosze <= 0) return null;
 
     const studentCharges = charges.filter(c => c.student_id === selectedStudent.id);
     const studentChargeIds = new Set(studentCharges.map(c => c.id));
     const studentAllocs = paymentAllocations.filter(a => studentChargeIds.has(a.charge_id));
-    return proposeFifoAllocation(amountGrosze, studentCharges, studentAllocs, payments, lessons);
-  }, [selectedStudent, payType, payAmountStr, charges, paymentAllocations, payments, lessons]);
+    return proposeFifoAllocation(parsedPayAmount.grosze, studentCharges, studentAllocs, payments, lessons);
+  }, [selectedStudent, payType, parsedPayAmount, charges, paymentAllocations, payments, lessons]);
 
-  // Filter students
+  // Filter students (diacritic-insensitive, reversed name order, guardians, phones)
   const filteredStudents = useMemo(() => {
     return students.filter(s => {
-      const matchesSearch = `${s.first_name} ${s.last_name} ${s.grade_level} ${s.notes}`
-        .toLowerCase()
-        .includes(searchQuery.toLowerCase());
-
-      if (!matchesSearch) return false;
+      if (!matchesStudentQuery(s, guardians, searchQuery)) return false;
 
       if (filterType === 'active') return s.status === 'active';
       if (filterType === 'debt') {
@@ -193,11 +211,15 @@ export const StudentsView: React.FC = () => {
       }
       return true;
     });
-  }, [students, searchQuery, filterType, studentBalanceMap]);
+  }, [students, guardians, searchQuery, filterType, studentBalanceMap]);
 
   const handleAddStudentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const rateGrosze = Money.parse(newRateStr);
+    if (!parsedNewRate.ok || parsedNewRate.grosze <= 0) {
+      alert(parsedNewRate.error || 'Podaj prawidłową stawkę (większą od zera).');
+      return;
+    }
+    const rateGrosze = parsedNewRate.grosze;
     await createStudent(
       {
         first_name: newFirstName,
@@ -228,11 +250,11 @@ export const StudentsView: React.FC = () => {
     e.preventDefault();
     if (!selectedStudent) return;
 
-    const amountGrosze = Money.parse(payAmountStr);
-    if (amountGrosze <= 0) {
-      alert('Podaj prawidłową kwotę.');
+    if (!parsedPayAmount.ok || parsedPayAmount.grosze <= 0) {
+      alert(parsedPayAmount.error || 'Podaj prawidłową kwotę.');
       return;
     }
+    const amountGrosze = parsedPayAmount.grosze;
 
     const availableCredit = studentBalanceMap.get(selectedStudent.id)?.credit || 0;
     if (payType === 'zwrot' && amountGrosze > availableCredit) {
@@ -275,7 +297,7 @@ export const StudentsView: React.FC = () => {
       <div style={{ marginBottom: 12 }}>
         <input
           type="search"
-          placeholder="Szukaj ucznia, klasy lub notatki..."
+          placeholder="Szukaj ucznia, rodzica, telefonu lub klasy..."
           className="ios-input"
           value={searchQuery}
           onChange={e => setSearchQuery(e.target.value)}
@@ -546,6 +568,9 @@ export const StudentsView: React.FC = () => {
                     .sort((a, b) => b.received_date.localeCompare(a.received_date) || b.created_at.localeCompare(a.created_at))
                     .map(p => {
                       const isRefund = p.payment_type === 'zwrot';
+                      const isStorno = p.payment_type === 'storno';
+                      const isReversed = reversedPaymentIds.has(p.id);
+                      const isNegative = isRefund || isStorno;
                       return (
                         <div
                           key={p.id}
@@ -554,20 +579,70 @@ export const StudentsView: React.FC = () => {
                             borderBottom: '1px solid var(--ios-separator)',
                             display: 'flex',
                             justifyContent: 'space-between',
-                            fontSize: 13
+                            alignItems: 'center',
+                            gap: 8,
+                            fontSize: 13,
+                            opacity: isReversed || isStorno ? 0.7 : 1
                           }}
                         >
-                          <div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                               <strong>{p.received_date}</strong> • {p.method.toUpperCase()}
                               {isRefund && (
                                 <span className="ios-badge ios-badge-red" style={{ fontSize: 9 }}>ZWROT</span>
                               )}
+                              {isStorno && (
+                                <span className="ios-badge" style={{ fontSize: 9, backgroundColor: 'rgba(142,142,147,0.2)', color: 'var(--ios-text-secondary)' }}>
+                                  STORNO
+                                </span>
+                              )}
+                              {isReversed && (
+                                <span className="ios-badge" style={{ fontSize: 9, backgroundColor: 'rgba(142,142,147,0.2)', color: 'var(--ios-text-secondary)' }}>
+                                  ANULOWANA
+                                </span>
+                              )}
                             </div>
-                            <div style={{ color: 'var(--ios-text-secondary)' }}>{p.description}</div>
+                            <div style={{ color: 'var(--ios-text-secondary)', wordBreak: 'break-word' }}>{p.description}</div>
                           </div>
-                          <div style={{ color: isRefund ? 'var(--ios-red)' : 'var(--ios-green)', fontWeight: 700 }}>
-                            {isRefund ? '-' : '+'}{Money.format(p.amount)}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                            <div
+                              style={{
+                                color: isNegative ? 'var(--ios-red)' : isReversed ? 'var(--ios-text-secondary)' : 'var(--ios-green)',
+                                textDecoration: isReversed ? 'line-through' : 'none',
+                                fontWeight: 700
+                              }}
+                            >
+                              {isNegative ? '-' : '+'}{Money.format(p.amount)}
+                            </div>
+                            {p.payment_type === 'wplata' && !isReversed && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const reason = prompt(
+                                    `Czy na pewno chcesz anulować (wystornować) wpłatę ${Money.format(p.amount)}?\n\nPodaj powód:`,
+                                    'Błędna wpłata'
+                                  );
+                                  if (reason === null) return;
+                                  try {
+                                    await cancelPayment(p.id, reason);
+                                  } catch (err: any) {
+                                    alert(err?.message || 'Nie udało się anulować wpłaty.');
+                                  }
+                                }}
+                                style={{
+                                  border: 'none',
+                                  background: 'rgba(255,59,48,0.1)',
+                                  color: 'var(--ios-red)',
+                                  borderRadius: 6,
+                                  padding: '3px 6px',
+                                  fontSize: 10,
+                                  fontWeight: 600,
+                                  cursor: 'pointer'
+                                }}
+                              >
+                                Anuluj
+                              </button>
+                            )}
                           </div>
                         </div>
                       );
@@ -677,10 +752,15 @@ export const StudentsView: React.FC = () => {
                   <label style={{ fontSize: 12, fontWeight: 600 }}>Stawka (zł)</label>
                   <input
                     type="text"
+                    inputMode="decimal"
                     className="ios-input"
+                    style={{ borderColor: newRateStr.trim() && !parsedNewRate.ok ? 'var(--ios-red)' : undefined }}
                     value={newRateStr}
                     onChange={e => setNewRateStr(e.target.value)}
                   />
+                  {newRateStr.trim() && !parsedNewRate.ok && (
+                    <div style={{ fontSize: 11, color: 'var(--ios-red)', marginTop: 2 }}>{parsedNewRate.error}</div>
+                  )}
                 </div>
               </div>
 
@@ -817,10 +897,15 @@ export const StudentsView: React.FC = () => {
                   <label style={{ fontSize: 12, fontWeight: 600 }}>Stawka za lekcję (zł)</label>
                   <input
                     type="text"
+                    inputMode="decimal"
                     className="ios-input"
+                    style={{ borderColor: editRateStr.trim() && !parsedEditRate.ok ? 'var(--ios-red)' : undefined }}
                     value={editRateStr}
                     onChange={e => setEditRateStr(e.target.value)}
                   />
+                  {editRateStr.trim() && !parsedEditRate.ok && (
+                    <div style={{ fontSize: 11, color: 'var(--ios-red)', marginTop: 2 }}>{parsedEditRate.error}</div>
+                  )}
                 </div>
               </div>
 
@@ -993,11 +1078,16 @@ export const StudentsView: React.FC = () => {
                     <label style={{ fontSize: 12, fontWeight: 600 }}>Kwota (zł)</label>
                     <input
                       type="text"
+                      inputMode="decimal"
                       required
                       className="ios-input"
+                      style={{ borderColor: payAmountStr.trim() && !parsedPayAmount.ok ? 'var(--ios-red)' : undefined }}
                       value={payAmountStr}
                       onChange={e => setPayAmountStr(e.target.value)}
                     />
+                    {payAmountStr.trim() && !parsedPayAmount.ok && (
+                      <div style={{ fontSize: 11, color: 'var(--ios-red)', marginTop: 2 }}>{parsedPayAmount.error}</div>
+                    )}
                   </div>
                 </div>
 
@@ -1077,15 +1167,16 @@ export const StudentsView: React.FC = () => {
                     )}
                   </div>
                 ) : (
-                  <div style={{ fontSize: 12, color: 'var(--ios-red)' }}>
-                    Zwrot pomniejszy nadpłatę ucznia (dostępne: {Money.format(availableCredit)}) i przychód PIT.
+                  <div style={{ fontSize: 12, color: 'var(--ios-red)', lineHeight: 1.4 }}>
+                    Zwrot pomniejszy nadpłatę ucznia (dostępne: {Money.format(availableCredit)}) oraz sumę otrzymanych wpłat (PIT) w raportach i eksporcie CSV. W razie zwrotu z innego kwartału potwierdź rozliczenie z księgowym.
                   </div>
                 )}
 
                 <button
                   type="submit"
+                  disabled={!parsedPayAmount.ok || parsedPayAmount.grosze <= 0}
                   className={`ios-btn ${payType === 'zwrot' ? 'ios-btn-danger' : 'ios-btn-success'}`}
-                  style={{ marginTop: 6 }}
+                  style={{ marginTop: 6, opacity: !parsedPayAmount.ok || parsedPayAmount.grosze <= 0 ? 0.55 : 1 }}
                 >
                   <IconCheck size={18} /> {payType === 'zwrot' ? 'Zaksięguj zwrot' : 'Zaksięguj wpłatę'}
                 </button>

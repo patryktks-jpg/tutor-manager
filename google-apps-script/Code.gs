@@ -600,7 +600,7 @@ function sendWeeklyTutorAlerts() {
   for (var j = 1; j < payments.length; j++) {
     var pAmt = Number(payments[j][2]) || 0;
     var pType = payments[j][6];
-    if (pType === 'zwrot') {
+    if (pType === 'zwrot' || pType === 'storno') {
       totalAllPayments -= pAmt;
     } else {
       totalAllPayments += pAmt;

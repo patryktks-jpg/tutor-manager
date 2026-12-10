@@ -43,4 +43,18 @@ describe('Money Module - Integer Grosze Arithmetic', () => {
     expect(() => Money.assertInteger(70.5)).toThrow(TypeError);
     expect(() => Money.format(70.5)).toThrow(TypeError);
   });
+
+  it('parses Polish thousands ("1.200,50") and rejects invalid text non-destructively via tryParse', () => {
+    expect(Money.tryParse('1.200,50')).toEqual({ ok: true, grosze: 120050, error: null });
+    expect(Money.tryParse('1.000.250,05 zł')).toEqual({ ok: true, grosze: 100025005, error: null });
+    expect(Money.parse('1.200,50')).toBe(120050);
+
+    expect(Money.tryParse('7o').ok).toBe(false);
+    expect(Money.tryParse('-').ok).toBe(false);
+    expect(Money.tryParse('-50').ok).toBe(false);
+    expect(Money.tryParse('70,').ok).toBe(false);
+    expect(Money.tryParse('70,123').ok).toBe(false);
+    expect(() => Money.parse('7o')).toThrow('Nieprawidłowa kwota');
+    expect(() => Money.parse('-')).toThrow('Nieprawidłowa kwota');
+  });
 });

@@ -2,12 +2,16 @@ import { Lesson, Charge, Payment, PaymentAllocation, IncomeEntry, PaymentMethod,
 import { generateUUID } from './crypto';
 import { deriveIncomeEntry } from './income';
 import { assessCancellation, DEFAULT_CANCEL_POLICY } from './cancelPolicy';
+import { getActiveIncomingPaymentIds, proposeCreditAllocationForCharge } from './allocation';
 
 export interface CompleteAndPayPayload {
   isAlreadyPaid: boolean;
   updatedLesson: Lesson;
   newCharge: Charge | null;
   targetChargeId: UUID;
+  creditAllocations: PaymentAllocation[];
+  allocatedFromCredit: number;
+  hasCrossQuarterWarning: boolean;
   newPayment: Payment | null;
   newAllocation: PaymentAllocation | null;
   newIncomeEntry: IncomeEntry | null;
@@ -17,13 +21,13 @@ export interface CompleteAndPayPayload {
 /**
  * Pure domain function to build complete and pay entities.
  * Guarantees:
- * 1. Strict idempotency: if lesson is already completed and fully paid, returns isAlreadyPaid: true
- *    and produces NO new payment, NO new charge, NO new allocation ("nic do zrobienia").
- * 2. Exactly 1 charge per lesson (uses existing if already created, otherwise creates 1 new).
- * 3. Exactly 1 payment with specified method.
- * 4. Exactly 1 allocation linking payment directly to targetChargeId.
- * 5. Distinct income entry per lesson using lesson_id (supports multiple lessons per day for same student).
- * 6. Deterministic, testable and free of UI/closure race conditions.
+ * 1. Prepayment-first settlement: when existingPayments is provided, consumes available
+ *    prepayment credit (FIFO) before creating any new Payment. A new Payment is created
+ *    ONLY for the remaining unpaid amount (> 0).
+ * 2. Strict idempotency: if lesson charge is already 100% paid prior to this call,
+ *    returns isAlreadyPaid: true and produces NO new payment/charge/allocations.
+ * 3. Exactly 1 active charge per lesson (uses existing if already created, otherwise creates 1 new).
+ * 4. Distinct income entry per lesson using lesson_id (supports multiple lessons per day for same student).
  */
 export function buildCompleteAndPayPayload(
   lesson: Lesson,
@@ -33,7 +37,8 @@ export function buildCompleteAndPayPayload(
   todayStr: string,
   nextIncomeNumber: string,
   method: PaymentMethod = 'blik',
-  nowIso: string = new Date().toISOString()
+  nowIso: string = new Date().toISOString(),
+  existingPayments?: Payment[]
 ): CompleteAndPayPayload {
   const lessonDate = lesson.start_at.slice(0, 10);
   const existingCharge = existingCharges.find(
@@ -43,34 +48,7 @@ export function buildCompleteAndPayPayload(
          !existingCharges.some(sc => sc.reverses_charge_id === c.id)
   );
 
-  // 1. Check if already fully paid (idempotency guarantee)
-  if (existingCharge) {
-    const totalAllocated = existingAllocations
-      .filter(a => a.charge_id === existingCharge.id)
-      .reduce((sum, a) => sum + a.amount, 0);
-
-    if (totalAllocated >= existingCharge.amount) {
-      // Należność jest już w pełni opłacona – nie twórz nowej płatności ani alokacji!
-      const updatedLesson: Lesson = {
-        ...lesson,
-        status: 'completed',
-        version: lesson.status === 'completed' ? lesson.version : lesson.version + 1,
-        updated_at: nowIso
-      };
-      return {
-        isAlreadyPaid: true,
-        updatedLesson,
-        newCharge: null,
-        targetChargeId: existingCharge.id,
-        newPayment: null,
-        newAllocation: null,
-        newIncomeEntry: null,
-        updatedIncomeEntry: null
-      };
-    }
-  }
-
-  // 2. Updated Lesson
+  // 1. Updated Lesson (only bump version if not already completed)
   const updatedLesson: Lesson = {
     ...lesson,
     status: 'completed',
@@ -78,12 +56,36 @@ export function buildCompleteAndPayPayload(
     updated_at: nowIso
   };
 
+  // 2. Check existing allocations prior to creating anything
+  const activePaymentIds = existingPayments !== undefined ? getActiveIncomingPaymentIds(existingPayments) : null;
+  const existingAllocatedBefore = existingCharge
+    ? existingAllocations
+        .filter(a => a.charge_id === existingCharge.id && (!activePaymentIds || activePaymentIds.has(a.payment_id)))
+        .reduce((sum, a) => sum + a.amount, 0)
+    : 0;
+
+  if (existingCharge && existingAllocatedBefore >= existingCharge.amount) {
+    return {
+      isAlreadyPaid: true,
+      updatedLesson,
+      newCharge: null,
+      targetChargeId: existingCharge.id,
+      creditAllocations: [],
+      allocatedFromCredit: 0,
+      hasCrossQuarterWarning: false,
+      newPayment: null,
+      newAllocation: null,
+      newIncomeEntry: null,
+      updatedIncomeEntry: null
+    };
+  }
+
   // 3. Charge: use existing or create new
   let newCharge: Charge | null = null;
-  let targetChargeId: UUID;
+  let targetCharge: Charge;
 
   if (existingCharge) {
-    targetChargeId = existingCharge.id;
+    targetCharge = existingCharge;
   } else {
     newCharge = {
       id: generateUUID(),
@@ -97,82 +99,147 @@ export function buildCompleteAndPayPayload(
       created_at: nowIso,
       updated_at: nowIso
     };
-    targetChargeId = newCharge.id;
+    targetCharge = newCharge;
   }
 
-  // 4. Payment
-  const newPayment: Payment = {
-    id: generateUUID(),
-    student_id: lesson.student_id,
-    amount: lesson.price_snapshot,
-    received_date: todayStr,
-    method,
-    description: `Płatność ${method.toUpperCase()} za lekcję z ${lessonDate}`,
-    payment_type: 'wplata',
-    version: 1,
-    created_at: nowIso,
-    updated_at: nowIso
-  };
+  const allCharges = newCharge ? [...existingCharges, newCharge] : existingCharges;
 
-  // 5. Payment Allocation strictly linked to target charge
-  const newAllocation: PaymentAllocation = {
-    id: generateUUID(),
-    payment_id: newPayment.id,
-    charge_id: targetChargeId,
-    amount: lesson.price_snapshot,
-    version: 1,
-    created_at: nowIso,
-    updated_at: nowIso
-  };
+  // 4. Consume available prepayment credit FIRST (when existingPayments is provided)
+  const creditAllocations: PaymentAllocation[] = [];
+  let allocatedFromCredit = 0;
+  let hasCrossQuarterWarning = false;
+  let remainingAmount = Math.max(0, targetCharge.amount - existingAllocatedBefore);
 
-  // 6. Income Entry: find by lesson_id first to support multiple lessons per day
+  if (existingPayments !== undefined && remainingAmount > 0) {
+    const creditProposal = proposeCreditAllocationForCharge(
+      targetCharge,
+      existingPayments,
+      existingAllocations,
+      allCharges
+    );
+
+    for (const item of creditProposal.allocations) {
+      creditAllocations.push({
+        id: generateUUID(),
+        payment_id: item.paymentId,
+        charge_id: targetCharge.id,
+        amount: item.amount,
+        version: 1,
+        created_at: nowIso,
+        updated_at: nowIso
+      });
+    }
+
+    allocatedFromCredit = creditProposal.totalAllocatedFromCredit;
+    hasCrossQuarterWarning = creditProposal.hasCrossQuarterWarning;
+    remainingAmount = creditProposal.remainingChargeAmount;
+  }
+
+  // 5. Create new Payment + Allocation ONLY for the unpaid remainder (> 0)
+  let newPayment: Payment | null = null;
+  let newAllocation: PaymentAllocation | null = null;
+
+  if (remainingAmount > 0) {
+    newPayment = {
+      id: generateUUID(),
+      student_id: lesson.student_id,
+      amount: remainingAmount,
+      received_date: todayStr,
+      method,
+      description: `Płatność ${method.toUpperCase()} za lekcję z ${lessonDate}`,
+      payment_type: 'wplata',
+      version: 1,
+      created_at: nowIso,
+      updated_at: nowIso
+    };
+
+    newAllocation = {
+      id: generateUUID(),
+      payment_id: newPayment.id,
+      charge_id: targetCharge.id,
+      amount: remainingAmount,
+      version: 1,
+      created_at: nowIso,
+      updated_at: nowIso
+    };
+  }
+
+  // 6. Income Entry: find by charge_id or lesson_id first to support multiple lessons per day
   const existingIncome = existingIncomeEntries.find(
-    e => (e.lesson_id && e.lesson_id === lesson.id) ||
+    e => (e.charge_id && e.charge_id === targetCharge.id) ||
+         (e.lesson_id && e.lesson_id === lesson.id) ||
          (!e.lesson_id && e.service_date === lessonDate && e.student_id === lesson.student_id)
   );
 
   let newIncomeEntry: IncomeEntry | null = null;
   let updatedIncomeEntry: IncomeEntry | null = null;
 
-  if (!existingIncome) {
-    newIncomeEntry = {
-      id: generateUUID(),
-      charge_id: targetChargeId,
-      number: nextIncomeNumber,
-      service_date: lessonDate,
-      accrual_date: lessonDate,
-      student_id: lesson.student_id,
-      lesson_id: lesson.id,
-      service_type: lesson.subject || 'Lekcja matematyki',
-      amount_due: lesson.price_snapshot,
-      amount_received: lesson.price_snapshot,
-      received_date: todayStr,
-      method,
-      status: 'paid',
-      version: 1,
-      created_at: nowIso,
-      updated_at: nowIso
-    };
+  if (existingPayments !== undefined) {
+    const combinedAllocations = [
+      ...existingAllocations,
+      ...creditAllocations,
+      ...(newAllocation ? [newAllocation] : [])
+    ];
+    const combinedPayments = newPayment ? [...existingPayments, newPayment] : existingPayments;
+    const derived = deriveIncomeEntry({
+      charge: targetCharge,
+      allocations: combinedAllocations,
+      payments: combinedPayments,
+      existingEntry: existingIncome || null,
+      number: existingIncome?.number || nextIncomeNumber,
+      nowIso
+    });
+    if (existingIncome) {
+      updatedIncomeEntry = derived;
+    } else {
+      newIncomeEntry = derived;
+    }
   } else {
-    updatedIncomeEntry = {
-      ...existingIncome,
-      charge_id: targetChargeId,
-      lesson_id: lesson.id,
-      amount_due: lesson.price_snapshot,
-      received_date: todayStr,
-      amount_received: lesson.price_snapshot,
-      method,
-      status: 'paid',
-      version: existingIncome.version + 1,
-      updated_at: nowIso
-    };
+    const totalReceived = existingAllocatedBefore + remainingAmount;
+    const latestMethod = newPayment ? newPayment.method : (existingIncome?.method || method);
+    if (!existingIncome) {
+      newIncomeEntry = {
+        id: generateUUID(),
+        charge_id: targetCharge.id,
+        number: nextIncomeNumber,
+        service_date: lessonDate,
+        accrual_date: lessonDate,
+        student_id: lesson.student_id,
+        lesson_id: lesson.id,
+        service_type: lesson.subject || 'Lekcja matematyki',
+        amount_due: targetCharge.amount,
+        amount_received: totalReceived,
+        received_date: totalReceived > 0 ? todayStr : undefined,
+        method: latestMethod,
+        status: totalReceived >= targetCharge.amount ? 'paid' : totalReceived > 0 ? 'partial' : 'unpaid',
+        version: 1,
+        created_at: nowIso,
+        updated_at: nowIso
+      };
+    } else {
+      updatedIncomeEntry = {
+        ...existingIncome,
+        charge_id: targetCharge.id,
+        lesson_id: lesson.id,
+        amount_due: targetCharge.amount,
+        received_date: totalReceived > 0 ? todayStr : existingIncome.received_date,
+        amount_received: totalReceived,
+        method: latestMethod,
+        status: totalReceived >= targetCharge.amount ? 'paid' : totalReceived > 0 ? 'partial' : 'unpaid',
+        version: existingIncome.version + 1,
+        updated_at: nowIso
+      };
+    }
   }
 
   return {
     isAlreadyPaid: false,
     updatedLesson,
     newCharge,
-    targetChargeId,
+    targetChargeId: targetCharge.id,
+    creditAllocations,
+    allocatedFromCredit,
+    hasCrossQuarterWarning,
     newPayment,
     newAllocation,
     newIncomeEntry,
@@ -191,11 +258,13 @@ export interface LessonStatusChangePayload {
 /**
  * Pure domain function to handle lesson status transitions:
  * 1. Restoring to 'planned' or cancelling ('cancelled_student' / 'cancelled_tutor'):
- *    - Stornos all active, positive, unpaid charges for this lesson ('lesson' and 'paid_cancellation')
- *      using negative storno entries with original accrual_date, and zeroes out linked income entries.
+ *    - Stornos ALL active, positive charges for this lesson ('lesson' and 'paid_cancellation'),
+ *      INCLUDING previously paid/prepayment-allocated charges so prepaid funds automatically return
+ *      to the student's credit wallet (getAvailableCreditPayments ignores allocations to storned charges),
+ *      and zeroes out linked income entries (amount_due: 0, amount_received: 0, received_date: undefined).
  *    - Cancelled lessons ('cancelled_student' / 'cancelled_tutor') NEVER create a fee or debt.
  * 2. Changing to 'no_show' (explicitly 100% paid student absence):
- *    - Stornos any unpaid regular 'lesson' charge first.
+ *    - Stornos any active 'lesson' charge first (returning allocated prepayments if any).
  *    - Assesses 'paid_cancellation' fee only if no active cancellation charge exists yet.
  * 3. Immutable financial history: never mutates or deletes existing financial records; uses storno entries.
  */
@@ -203,7 +272,7 @@ export function buildLessonStatusChangePayload(
   lesson: Lesson,
   targetStatus: LessonStatus,
   existingCharges: Charge[],
-  existingAllocations: PaymentAllocation[],
+  _existingAllocations: PaymentAllocation[],
   existingIncomeEntries: IncomeEntry[],
   options?: {
     note?: string;
@@ -228,7 +297,7 @@ export function buildLessonStatusChangePayload(
   let newCancellationCharge: Charge | null = null;
   let newCancellationIncomeEntry: IncomeEntry | null = null;
 
-  const stornoUnpaidCharges = (chargeTypes: Array<Charge['charge_type']>, prefix: string) => {
+  const stornoActiveCharges = (chargeTypes: Array<Charge['charge_type']>, prefix: string) => {
     const activeCharges = existingCharges.filter(
       c => c.lesson_id === lesson.id &&
            chargeTypes.includes(c.charge_type) &&
@@ -237,11 +306,6 @@ export function buildLessonStatusChangePayload(
     );
 
     for (const ch of activeCharges) {
-      const allocated = existingAllocations
-        .filter(a => a.charge_id === ch.id)
-        .reduce((sum, a) => sum + a.amount, 0);
-      if (allocated > 0) continue;
-
       stornoCharges.push({
         id: generateUUID(),
         student_id: ch.student_id,
@@ -258,7 +322,7 @@ export function buildLessonStatusChangePayload(
 
       const matchingIncomes = existingIncomeEntries.filter(
         e => (e.charge_id === ch.id || (!e.charge_id && e.lesson_id === lesson.id)) &&
-             (e.amount_due > 0 || e.status !== 'paid')
+             (e.amount_due > 0 || e.amount_received > 0 || e.status !== 'paid')
       );
       for (const inc of matchingIncomes) {
         if (updatedIncomeIds.has(inc.id)) continue;
@@ -266,6 +330,8 @@ export function buildLessonStatusChangePayload(
         updatedIncomeEntries.push({
           ...inc,
           amount_due: 0,
+          amount_received: 0,
+          received_date: undefined,
           status: 'paid',
           version: inc.version + 1,
           updated_at: nowIso
@@ -275,15 +341,15 @@ export function buildLessonStatusChangePayload(
   };
 
   // 1. Transitioning to 'planned' or regular cancellation ('cancelled_student' / 'cancelled_tutor'):
-  //    Always storno any unpaid 'lesson' and 'paid_cancellation' charges and NEVER create a fee.
+  //    Always storno any active 'lesson' and 'paid_cancellation' charges and NEVER create a fee.
   if (targetStatus === 'planned' || targetStatus === 'cancelled_student' || targetStatus === 'cancelled_tutor') {
     const prefix = targetStatus === 'planned' ? 'Storno: ' : 'Storno odwołanej lekcji: ';
-    stornoUnpaidCharges(['paid_cancellation', 'lesson'], prefix);
+    stornoActiveCharges(['paid_cancellation', 'lesson'], prefix);
   }
 
   // 2. Transitioning to explicit 'no_show' (100% odpłatna nieobecność ucznia):
   if (targetStatus === 'no_show') {
-    stornoUnpaidCharges(['lesson'], 'Storno odwołanej lekcji: ');
+    stornoActiveCharges(['lesson'], 'Storno odwołanej lekcji: ');
 
     const hasActiveCancelCharge = existingCharges.some(
       c => c.lesson_id === lesson.id &&

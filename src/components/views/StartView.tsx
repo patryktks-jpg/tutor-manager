@@ -34,7 +34,6 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
     completeAndPayLesson,
     markLessonCompleted,
     recordLessonPayment,
-    applyCreditToOpenCharges,
     updateLessonStatus,
     rescheduleLesson
   } = useApp();
@@ -103,7 +102,6 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
       hoursCancelled: Math.round(hoursCancelled / 60 * 10) / 10,
       accruedGrosze,
       receivedGrosze,
-      toPayGrosze: Math.max(0, accruedGrosze - receivedGrosze),
       activeStudentsCount: students.filter(s => s.status === 'active').length
     };
   }, [todayStr, lessons, charges, payments, students]);
@@ -122,6 +120,17 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
   const balanceMap = useMemo(() => {
     return getChargesBalance(charges, paymentAllocations, payments, lessons);
   }, [charges, paymentAllocations, payments, lessons]);
+
+  // Exact sum of real open charges across all students (Issue #4 fix)
+  const totalUnpaidGrosze = useMemo(() => {
+    let sum = 0;
+    for (const item of balanceMap.values()) {
+      if (item.remainingAmount > 0) {
+        sum += item.remainingAmount;
+      }
+    }
+    return sum;
+  }, [balanceMap]);
 
   // Precomputed available credit (overpayment) per student
   const studentCreditMap = useMemo(() => {
@@ -632,8 +641,11 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
 
           <div className="ios-card" style={{ marginBottom: 0, padding: 12 }}>
             <div style={{ fontSize: 12, color: 'var(--ios-text-secondary)', marginBottom: 4 }}>Zaległości do zapłaty</div>
-            <div style={{ fontSize: 20, fontWeight: 800, color: weeklyStats.toPayGrosze > 0 ? 'var(--ios-red)' : 'var(--ios-text-primary)' }}>
-              {Money.format(weeklyStats.toPayGrosze)}
+            <div style={{ fontSize: 20, fontWeight: 800, color: totalUnpaidGrosze > 0 ? 'var(--ios-red)' : 'var(--ios-text-primary)' }}>
+              {Money.format(totalUnpaidGrosze)}
+            </div>
+            <div style={{ fontSize: 11, color: 'var(--ios-text-secondary)', marginTop: 2 }}>
+              Otwarte należności
             </div>
           </div>
 
@@ -666,6 +678,7 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
                 const coveredAmount = Math.min(studentCredit, selectedLesson.price_snapshot);
                 const remainingAfter = studentCredit - coveredAmount;
                 const remainingDebt = selectedLesson.price_snapshot - coveredAmount;
+                const coversFully = studentCredit >= selectedLesson.price_snapshot;
                 const lessonQuarter = getQuarterForDate(selectedLesson.start_at.slice(0, 10));
                 const oldestCreditQuarter = creditInfo?.creditPayments[0]
                   ? getQuarterForDate(creditInfo.creditPayments[0].payment.received_date)
@@ -677,7 +690,7 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
                 return (
                   <div>
                     {studentCredit > 0 && (
-                      <div style={{ marginBottom: 12 }}>
+                      <div style={{ marginBottom: coversFully ? 0 : 12 }}>
                         <button
                           className="ios-btn ios-btn-success"
                           style={{
@@ -692,8 +705,8 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
                           }}
                         >
                           <IconCheck size={16} />{' '}
-                          {studentCredit >= selectedLesson.price_snapshot
-                            ? `Zrealizowana — rozlicz z nadpłaty (-${Money.format(coveredAmount)}, zostanie ${Money.format(remainingAfter)})`
+                          {coversFully
+                            ? `Zrealizowana (z nadpłaty -${Money.format(coveredAmount)}, zostanie ${Money.format(remainingAfter)})`
                             : `Zrealizowana — użyj ${Money.format(coveredAmount)} z nadpłaty (zostanie ${Money.format(remainingDebt)} do dopłaty)`}
                         </button>
                         {hasCrossQuarter && (
@@ -704,55 +717,70 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
                       </div>
                     )}
 
-                    <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 8 }}>
-                      {studentCredit > 0 ? 'Lub przyjmij nową wpłatę:' : 'Wybierz formę płatności za lekcję:'}
-                    </div>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, marginBottom: 10 }}>
-                      <button
-                        className="ios-btn ios-btn-success"
-                        style={{ padding: '10px 4px', fontSize: 13, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}
-                        onClick={async () => {
-                          await completeAndPayLesson(selectedLesson.id, 'blik');
-                          setShowActionModal(false);
-                        }}
-                      >
-                        <span style={{ fontWeight: 800 }}>BLIK</span>
-                        <span style={{ fontSize: 10, opacity: 0.85 }}>Zapłacona</span>
-                      </button>
-                      <button
-                        className="ios-btn ios-btn-primary"
-                        style={{ padding: '10px 4px', fontSize: 13, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}
-                        onClick={async () => {
-                          await completeAndPayLesson(selectedLesson.id, 'przelew');
-                          setShowActionModal(false);
-                        }}
-                      >
-                        <span style={{ fontWeight: 800 }}>Przelew</span>
-                        <span style={{ fontSize: 10, opacity: 0.85 }}>Zapłacona</span>
-                      </button>
-                      <button
-                        className="ios-btn ios-btn-secondary"
-                        style={{ padding: '10px 4px', fontSize: 13, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}
-                        onClick={async () => {
-                          await completeAndPayLesson(selectedLesson.id, 'gotowka');
-                          setShowActionModal(false);
-                        }}
-                      >
-                        <span style={{ fontWeight: 800 }}>Gotówka</span>
-                        <span style={{ fontSize: 10, opacity: 0.85 }}>Zapłacona</span>
-                      </button>
-                    </div>
+                    {/* Ukryj ręczne przyciski BLIK/Przelew/Gotówka, gdy nadpłata pokrywa 100% lekcji (Issue #1 fix) */}
+                    {!coversFully && (
+                      <>
+                        <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 8 }}>
+                          {studentCredit > 0
+                            ? `Lub użyj nadpłaty (${Money.format(coveredAmount)}) i dopłać resztę (${Money.format(remainingDebt)}):`
+                            : 'Wybierz formę płatności za lekcję:'}
+                        </div>
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, marginBottom: 10 }}>
+                          <button
+                            className="ios-btn ios-btn-success"
+                            style={{ padding: '10px 4px', fontSize: 13, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}
+                            onClick={async () => {
+                              await completeAndPayLesson(selectedLesson.id, 'blik');
+                              setShowActionModal(false);
+                            }}
+                          >
+                            <span style={{ fontWeight: 800 }}>BLIK</span>
+                            <span style={{ fontSize: 10, opacity: 0.85 }}>
+                              {studentCredit > 0 ? `Dopłać ${Money.format(remainingDebt)}` : 'Zapłacona'}
+                            </span>
+                          </button>
+                          <button
+                            className="ios-btn ios-btn-primary"
+                            style={{ padding: '10px 4px', fontSize: 13, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}
+                            onClick={async () => {
+                              await completeAndPayLesson(selectedLesson.id, 'przelew');
+                              setShowActionModal(false);
+                            }}
+                          >
+                            <span style={{ fontWeight: 800 }}>Przelew</span>
+                            <span style={{ fontSize: 10, opacity: 0.85 }}>
+                              {studentCredit > 0 ? `Dopłać ${Money.format(remainingDebt)}` : 'Zapłacona'}
+                            </span>
+                          </button>
+                          <button
+                            className="ios-btn ios-btn-secondary"
+                            style={{ padding: '10px 4px', fontSize: 13, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}
+                            onClick={async () => {
+                              await completeAndPayLesson(selectedLesson.id, 'gotowka');
+                              setShowActionModal(false);
+                            }}
+                          >
+                            <span style={{ fontWeight: 800 }}>Gotówka</span>
+                            <span style={{ fontSize: 10, opacity: 0.85 }}>
+                              {studentCredit > 0 ? `Dopłać ${Money.format(remainingDebt)}` : 'Zapłacona'}
+                            </span>
+                          </button>
+                        </div>
 
-                    <button
-                      className="ios-btn ios-btn-secondary"
-                      style={{ width: '100%', fontSize: 13 }}
-                      onClick={async () => {
-                        await markLessonCompleted(selectedLesson.id);
-                        setShowActionModal(false);
-                      }}
-                    >
-                      <IconCheck size={16} /> Zrealizowana (Do zapłaty później)
-                    </button>
+                        {studentCredit === 0 && (
+                          <button
+                            className="ios-btn ios-btn-secondary"
+                            style={{ width: '100%', fontSize: 13 }}
+                            onClick={async () => {
+                              await markLessonCompleted(selectedLesson.id);
+                              setShowActionModal(false);
+                            }}
+                          >
+                            <IconCheck size={16} /> Zrealizowana (Do zapłaty później)
+                          </button>
+                        )}
+                      </>
+                    )}
                   </div>
                 );
               })()}
@@ -779,8 +807,12 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
                        c.amount > 0 &&
                        !charges.some(sc => sc.reverses_charge_id === c.id)
                 );
+                const remainingAmount = charge
+                  ? (balanceMap.get(charge.id)?.remainingAmount ?? 0)
+                  : selectedLesson.price_snapshot;
                 const isPaid = charge ? balanceMap.get(charge.id)?.status === 'paid' : false;
                 const studentCredit = studentCreditMap.get(selectedLesson.student_id)?.totalAvailableCredit || 0;
+                const creditCoversFull = studentCredit >= remainingAmount && remainingAmount > 0;
                 return (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                     {isPaid ? (
@@ -794,22 +826,30 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
                             className="ios-btn ios-btn-primary"
                             style={{ fontWeight: 700 }}
                             onClick={async () => {
-                              await applyCreditToOpenCharges(selectedLesson.student_id);
+                              await recordLessonPayment(selectedLesson.id, payMethod);
                               setShowActionModal(false);
                             }}
                           >
-                            <IconCheck size={18} /> Rozlicz z nadpłaty (dostępne: {Money.format(studentCredit)})
+                            <IconCheck size={18} />{' '}
+                            {creditCoversFull
+                              ? `Zrealizowana / Rozlicz z nadpłaty (${Money.format(remainingAmount)})`
+                              : `Użyj nadpłaty (${Money.format(studentCredit)})`}
                           </button>
                         )}
-                        <button
-                          className="ios-btn ios-btn-success"
-                          onClick={() => {
-                            setShowActionModal(false);
-                            setShowPayModal(true);
-                          }}
-                        >
-                          <IconCheck size={18} /> Zarejestruj wpłatę
-                        </button>
+                        {!creditCoversFull && (
+                          <button
+                            className="ios-btn ios-btn-success"
+                            onClick={() => {
+                              setShowActionModal(false);
+                              setShowPayModal(true);
+                            }}
+                          >
+                            <IconCheck size={18} />{' '}
+                            {studentCredit > 0
+                              ? `Użyj nadpłaty i dopłać ${Money.format(remainingAmount - studentCredit)}`
+                              : 'Zarejestruj wpłatę'}
+                          </button>
+                        )}
                       </>
                     )}
                     <button
@@ -897,30 +937,43 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
         const remainingToPay = activeCharge
           ? (balanceMap.get(activeCharge.id)?.remainingAmount ?? selectedLesson.price_snapshot)
           : selectedLesson.price_snapshot;
+        const studentCredit = studentCreditMap.get(selectedLesson.student_id)?.totalAvailableCredit || 0;
+        const creditUsed = Math.min(studentCredit, remainingToPay);
+        const netCashToPay = Math.max(0, remainingToPay - creditUsed);
 
         return (
           <div className="ios-modal-overlay" onClick={() => setShowPayModal(false)}>
             <div className="ios-modal-content" onClick={e => e.stopPropagation()}>
               <div className="ios-modal-grabber" />
-              <h3 style={{ fontSize: 18, fontWeight: 700, marginBottom: 6 }}>Zarejestruj wpłatę za lekcję</h3>
+              <h3 style={{ fontSize: 18, fontWeight: 700, marginBottom: 6 }}>
+                {netCashToPay === 0 ? 'Rozlicz z nadpłaty' : 'Zarejestruj wpłatę za lekcję'}
+              </h3>
               <p style={{ fontSize: 13, color: 'var(--ios-text-secondary)', marginBottom: 14 }}>
-                Kwota do zapłaty: <strong>{Money.format(remainingToPay)}</strong>
+                Należność: <strong>{Money.format(remainingToPay)}</strong>
+                {creditUsed > 0 && (
+                  <>
+                    {' '}• Z nadpłaty: <strong style={{ color: 'var(--ios-green)' }}>-{Money.format(creditUsed)}</strong>
+                    {' '}• Do dopłaty: <strong>{Money.format(netCashToPay)}</strong>
+                  </>
+                )}
               </p>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div>
-                  <label style={{ fontSize: 12, fontWeight: 600 }}>Metoda płatności:</label>
-                  <select
-                    className="ios-input"
-                    value={payMethod}
-                    onChange={e => setPayMethod(e.target.value as PaymentMethod)}
-                  >
-                    <option value="blik">BLIK</option>
-                    <option value="gotowka">Gotówka</option>
-                    <option value="przelew">Przelew</option>
-                    <option value="inna">Inna</option>
-                  </select>
-                </div>
+                {netCashToPay > 0 && (
+                  <div>
+                    <label style={{ fontSize: 12, fontWeight: 600 }}>Metoda płatności (dopłata):</label>
+                    <select
+                      className="ios-input"
+                      value={payMethod}
+                      onChange={e => setPayMethod(e.target.value as PaymentMethod)}
+                    >
+                      <option value="blik">BLIK</option>
+                      <option value="gotowka">Gotówka</option>
+                      <option value="przelew">Przelew</option>
+                      <option value="inna">Inna</option>
+                    </select>
+                  </div>
+                )}
 
                 <button
                   className="ios-btn ios-btn-success"
@@ -929,7 +982,12 @@ export const StartView: React.FC<StartViewProps> = ({ onOpenSettings, onOpenCale
                     setShowPayModal(false);
                   }}
                 >
-                  <IconCheck size={18} /> Zaksięguj wpłatę ({Money.format(remainingToPay)} • {payMethod.toUpperCase()})
+                  <IconCheck size={18} />{' '}
+                  {netCashToPay === 0
+                    ? `Rozlicz z nadpłaty (-${Money.format(creditUsed)})`
+                    : creditUsed > 0
+                      ? `Użyj nadpłaty i dopłać (${Money.format(netCashToPay)} • ${payMethod.toUpperCase()})`
+                      : `Zaksięguj wpłatę (${Money.format(netCashToPay)} • ${payMethod.toUpperCase()})`}
                 </button>
               </div>
             </div>

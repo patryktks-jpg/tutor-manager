@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { Money } from '../../domain/money';
 import { PaymentMethod } from '../../domain/types';
 import { getWarsawDateStr } from '../../domain/dateUtils';
+import { getLastPreCleanBackup } from '../../db/sync';
 import { IconCheck, IconLock, IconRefresh, IconDownload } from '../common/Icons';
 
 interface SettingsViewProps {
@@ -15,6 +16,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onClose }) => {
     activeLegalParam,
     offlineQueueCount,
     rejectedOperations,
+    dataWarnings,
     retryRejectedOperation,
     retryAllRejectedOperations,
     dismissRejectedOperation,
@@ -50,15 +52,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onClose }) => {
   const [minWageStr, setMinWageStr] = useState(Money.format(activeLegalParam.min_wage, false));
   const [factorPct, setFactorPct] = useState(activeLegalParam.factor_pct);
 
+  const parsedDefaultRate = useMemo(
+    () => Money.tryParse(defaultRateStr, { allowEmpty: true, allowNegative: false }),
+    [defaultRateStr]
+  );
+  const parsedMinWage = useMemo(
+    () => Money.tryParse(minWageStr, { allowEmpty: true, allowNegative: false }),
+    [minWageStr]
+  );
+  const lastPreCleanBackup = useMemo(
+    () => getLastPreCleanBackup(),
+    [syncStatus.lastResult]
+  );
+
   // PIN
   const [pinEnabled, setPinEnabled] = useState(settings.pin_enabled || false);
   const [newPin, setNewPin] = useState('');
 
   const handleSaveTutorProfile = async () => {
-    const rateGrosze = Money.parse(defaultRateStr);
+    if (!parsedDefaultRate.ok || parsedDefaultRate.grosze <= 0) {
+      alert(parsedDefaultRate.error || 'Podaj prawidłową domyślną stawkę.');
+      return;
+    }
     await updateSettings({
       tutor_name: tutorName,
-      default_rate: rateGrosze,
+      default_rate: parsedDefaultRate.grosze,
       default_payment_method: defaultMethod
     });
     alert('Zapisano profil.');
@@ -81,7 +99,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onClose }) => {
   };
 
   const handleSaveLegal = async () => {
-    const minWageGrosze = Money.parse(minWageStr);
+    if (!parsedMinWage.ok || parsedMinWage.grosze <= 0) {
+      alert(parsedMinWage.error || 'Podaj prawidłową płacę minimalną.');
+      return;
+    }
+    const minWageGrosze = parsedMinWage.grosze;
     const calculatedLimit = Money.multiplyPercent(minWageGrosze, factorPct);
     await updateLegalParams({
       ...activeLegalParam,
@@ -188,10 +210,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onClose }) => {
               <label style={{ fontSize: 12, fontWeight: 600 }}>Domyślna stawka (zł)</label>
               <input
                 type="text"
+                inputMode="decimal"
                 className="ios-input"
+                style={{ borderColor: defaultRateStr.trim() && !parsedDefaultRate.ok ? 'var(--ios-red)' : undefined }}
                 value={defaultRateStr}
                 onChange={e => setDefaultRateStr(e.target.value)}
               />
+              {defaultRateStr.trim() && !parsedDefaultRate.ok && (
+                <div style={{ fontSize: 11, color: 'var(--ios-red)', marginTop: 2 }}>{parsedDefaultRate.error}</div>
+              )}
             </div>
 
             <div>
@@ -229,10 +256,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onClose }) => {
               <label style={{ fontSize: 12, fontWeight: 600 }}>Płaca minimalna (zł)</label>
               <input
                 type="text"
+                inputMode="decimal"
                 className="ios-input"
+                style={{ borderColor: minWageStr.trim() && !parsedMinWage.ok ? 'var(--ios-red)' : undefined }}
                 value={minWageStr}
                 onChange={e => setMinWageStr(e.target.value)}
               />
+              {minWageStr.trim() && !parsedMinWage.ok && (
+                <div style={{ fontSize: 11, color: 'var(--ios-red)', marginTop: 2 }}>{parsedMinWage.error}</div>
+              )}
             </div>
 
             <div>
@@ -248,7 +280,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onClose }) => {
 
           <div style={{ backgroundColor: 'var(--ios-system-bg)', padding: 10, borderRadius: 8, fontSize: 13 }}>
             Wyliczony limit kwartalny:{' '}
-            <strong>{Money.format(Money.multiplyPercent(Money.parse(minWageStr || '0'), factorPct))}</strong>
+            <strong>
+              {parsedMinWage.ok && parsedMinWage.grosze > 0
+                ? Money.format(Money.multiplyPercent(parsedMinWage.grosze, factorPct))
+                : 'Nieprawidłowa kwota'}
+            </strong>
           </div>
 
           <button onClick={handleSaveLegal} className="ios-btn ios-btn-secondary">
@@ -343,7 +379,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onClose }) => {
             </button>
             <button
               onClick={async () => {
-                if (confirm('Czy chcesz pobrać czyste dane z Twojego Arkusza Google? To usunie lokalne duplikaty i naprawi sumy finansowe.')) {
+                if (confirm('Pobierze aktualny stan z Arkusza Google. Najpierw wyśle oczekujące zmiany z kolejki (w razie braku sieci operacja zostanie zablokowana), a przed czyszczeniem zapisze lokalną kopię zapasową. Kontynuować?')) {
                   const res = await pullCleanFromGas();
                   alert(res.message);
                 }
@@ -354,6 +390,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onClose }) => {
             >
               <IconRefresh size={16} /> Pobierz czyste dane z Arkusza (Napraw sumy)
             </button>
+            {lastPreCleanBackup && (
+              <button
+                type="button"
+                onClick={() => {
+                  const blob = new Blob([lastPreCleanBackup.json], { type: 'application/json' });
+                  const url = URL.createObjectURL(blob);
+                  const link = document.createElement('a');
+                  link.href = url;
+                  link.download = `tutor_manager_preclean_${(lastPreCleanBackup.createdAt || getWarsawDateStr()).slice(0, 10)}.json`;
+                  link.click();
+                  URL.revokeObjectURL(url);
+                }}
+                className="ios-btn ios-btn-secondary"
+                style={{ width: '100%', marginTop: 8, fontSize: 12 }}
+              >
+                <IconDownload size={14} /> Pobierz automatyczną kopię sprzed czyszczenia (.json)
+              </button>
+            )}
             <div style={{ marginTop: 12, padding: 10, borderRadius: 10, background: 'var(--ios-bg)', border: '1px solid var(--ios-border)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, marginBottom: 4 }}>
                 <span style={{ color: 'var(--ios-text-secondary)' }}>Oczekujące w kolejce offline:</span>
@@ -366,6 +420,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onClose }) => {
                 </span>
               </div>
             </div>
+
+            {dataWarnings.length > 0 && (
+              <div style={{ marginTop: 12, padding: 12, borderRadius: 12, background: 'rgba(255,149,0,0.1)', border: '1px solid rgba(255,149,0,0.35)' }}>
+                <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--ios-amber)', marginBottom: 4 }}>
+                  ⚠️ Ostrzeżenia integralności bazy ({dataWarnings.length})
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--ios-text-primary)' }}>
+                  {dataWarnings.map((w, idx) => (
+                    <div key={idx}>• {w}</div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {rejectedOperations.length > 0 && (
               <div style={{ marginTop: 12, padding: 12, borderRadius: 12, background: 'rgba(255,59,48,0.08)', border: '1px solid rgba(255,59,48,0.3)' }}>

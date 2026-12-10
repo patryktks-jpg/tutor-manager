@@ -42,7 +42,7 @@ function initializeAllSheets() {
     ],
     payments: [
       'id', 'student_id', 'amount', 'received_date', 'method', 'description',
-      'payment_type', 'version', 'created_at', 'updated_at'
+      'payment_type', 'reverses_payment_id', 'version', 'created_at', 'updated_at'
     ],
     payment_allocations: [
       'id', 'payment_id', 'charge_id', 'amount', 'version', 'created_at', 'updated_at'

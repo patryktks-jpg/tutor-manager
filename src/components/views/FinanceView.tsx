@@ -1,9 +1,16 @@
 import React, { useState, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { Money } from '../../domain/money';
-import { getChargesBalance, proposeFifoAllocation, getAvailableCreditPayments } from '../../domain/allocation';
+import {
+  getChargesBalance,
+  proposeFifoAllocation,
+  getAvailableCreditPayments,
+  getReversedPaymentIds
+} from '../../domain/allocation';
+import { matchesStudentQuery } from '../../domain/studentSearch';
 import { PaymentMethod, PaymentType, Student } from '../../domain/types';
-import { IconDownload, IconX, IconCheck, IconPlus } from '../common/Icons';
+import { IconDownload, IconX, IconCheck, IconPlus, IconSearch } from '../common/Icons';
+import { StudentCombobox } from '../common/StudentCombobox';
 
 export const FinanceView: React.FC = () => {
   const {
@@ -12,15 +19,19 @@ export const FinanceView: React.FC = () => {
     paymentAllocations,
     incomeEntries,
     students,
+    guardians,
     lessons,
     todayStr,
     deleteCharge,
     recordPayment,
+    cancelPayment,
     applyCreditToOpenCharges
   } = useApp();
+
   const [activeSubTab, setActiveSubTab] = useState<'charges' | 'payments' | 'register'>('charges');
   const [chargesFilter, setChargesFilter] = useState<'all' | 'open' | 'credit'>('open');
-  const [periodFilter, setPeriodFilter] = useState('2026-11');
+  const [periodFilter, setPeriodFilter] = useState(() => todayStr.slice(0, 7));
+  const [studentSearch, setStudentSearch] = useState('');
 
   // Payment / Overpayment / Refund Modal state
   const [showPayModal, setShowPayModal] = useState(false);
@@ -37,21 +48,20 @@ export const FinanceView: React.FC = () => {
     paymentType?: PaymentType;
     desc?: string;
   }) => {
-    const defaultStudentId =
-      opts?.studentId ||
-      students.find(s => s.status === 'active')?.id ||
-      students[0]?.id ||
-      '';
-    const targetStudent = students.find(s => s.id === defaultStudentId);
-    const defaultAmt =
-      opts?.amountGrosze !== undefined
-        ? opts.amountGrosze
-        : targetStudent?.default_rate || 7000;
+    const initialStudentId = opts?.studentId || '';
+    const targetStudent = students.find(s => s.id === initialStudentId);
     const type = opts?.paymentType || 'wplata';
 
-    setPayModalStudentId(defaultStudentId);
+    let initialAmountStr = '';
+    if (opts?.amountGrosze !== undefined) {
+      initialAmountStr = Money.format(opts.amountGrosze, false);
+    } else if (targetStudent) {
+      initialAmountStr = Money.format(targetStudent.default_rate, false);
+    }
+
+    setPayModalStudentId(initialStudentId);
     setPayModalType(type);
-    setPayModalAmountStr(Money.format(defaultAmt, false));
+    setPayModalAmountStr(initialAmountStr);
     setPayModalDate(todayStr);
     setPayModalDesc(opts?.desc || (type === 'zwrot' ? 'Zwrot nadpłaty' : 'Wpłata z góry'));
     setShowPayModal(true);
@@ -62,19 +72,41 @@ export const FinanceView: React.FC = () => {
     [students, payModalStudentId]
   );
 
+  // Diacritic-insensitive matching student IDs across all Finance tabs (Issue #8)
+  const matchingStudentIds = useMemo(() => {
+    if (!studentSearch.trim()) return null;
+    return new Set(
+      students
+        .filter(s => matchesStudentQuery(s, guardians, studentSearch))
+        .map(s => s.id)
+    );
+  }, [students, guardians, studentSearch]);
+
+  // Safe non-throwing amount parsing (Issue #6)
+  const parsedPayModalAmount = useMemo(
+    () => Money.tryParse(payModalAmountStr, { allowEmpty: true, allowNegative: false }),
+    [payModalAmountStr]
+  );
+
+  const reversedPaymentIds = useMemo(() => getReversedPaymentIds(payments), [payments]);
+
   // Positive charges (exclude negative technical storno rows from display list)
   const visibleCharges = useMemo(() => {
-    return charges.filter(c => c.amount > 0);
-  }, [charges]);
+    return charges.filter(
+      c => c.amount > 0 && (!matchingStudentIds || matchingStudentIds.has(c.student_id))
+    );
+  }, [charges, matchingStudentIds]);
 
   // Charges balance & age of debt
   const openCharges = useMemo(() => {
     const balanceMap = getChargesBalance(charges, paymentAllocations, payments, lessons);
-    const list = Array.from(balanceMap.values()).filter(b => b.remainingAmount > 0);
+    const list = Array.from(balanceMap.values()).filter(
+      b => b.remainingAmount > 0 && (!matchingStudentIds || matchingStudentIds.has(b.charge.student_id))
+    );
 
     // Sort by oldest accrual_date first (age of debt)
     return list.sort((a, b) => a.charge.accrual_date.localeCompare(b.charge.accrual_date));
-  }, [charges, paymentAllocations, payments, lessons]);
+  }, [charges, paymentAllocations, payments, lessons, matchingStudentIds]);
 
   // Precomputed available credit per student
   const studentCreditMap = useMemo(() => {
@@ -87,6 +119,7 @@ export const FinanceView: React.FC = () => {
 
   const studentsWithCredit = useMemo(() => {
     return students
+      .filter(s => !matchingStudentIds || matchingStudentIds.has(s.id))
       .map(s => {
         const credit = studentCreditMap.get(s.id) || 0;
         const estimatedLessons = s.default_rate > 0 ? Math.floor(credit / s.default_rate) : 0;
@@ -94,7 +127,7 @@ export const FinanceView: React.FC = () => {
       })
       .filter(item => item.credit > 0)
       .sort((a, b) => b.credit - a.credit);
-  }, [students, studentCreditMap]);
+  }, [students, studentCreditMap, matchingStudentIds]);
 
   // Group open charges by student (B2)
   const openDebtsByStudent = useMemo(() => {
@@ -112,11 +145,18 @@ export const FinanceView: React.FC = () => {
     return Array.from(map.values()).sort((a, b) => b.total - a.total);
   }, [openCharges, students]);
 
+  // Filtered payments list
+  const filteredPayments = useMemo(() => {
+    return payments
+      .filter(p => !matchingStudentIds || matchingStudentIds.has(p.student_id))
+      .slice()
+      .sort((a, b) => b.received_date.localeCompare(a.received_date) || b.created_at.localeCompare(a.created_at));
+  }, [payments, matchingStudentIds]);
+
   // Live FIFO allocation preview for modal (B2)
   const payAllocationPreview = useMemo(() => {
     if (!payModalStudent || payModalType !== 'wplata') return null;
-    const amountGrosze = Money.parse(payModalAmountStr || '0');
-    if (amountGrosze <= 0) return null;
+    if (!parsedPayModalAmount.ok || parsedPayModalAmount.grosze <= 0) return null;
 
     const studentCharges = charges.filter(c => c.student_id === payModalStudent.id);
     const studentAllocs = paymentAllocations.filter(a => {
@@ -124,17 +164,46 @@ export const FinanceView: React.FC = () => {
       return ch?.student_id === payModalStudent.id;
     });
 
-    return proposeFifoAllocation(amountGrosze, studentCharges, studentAllocs, payments, lessons);
-  }, [payModalStudent, payModalType, payModalAmountStr, charges, paymentAllocations, payments, lessons]);
+    return proposeFifoAllocation(parsedPayModalAmount.grosze, studentCharges, studentAllocs, payments, lessons);
+  }, [payModalStudent, payModalType, parsedPayModalAmount, charges, paymentAllocations, payments, lessons]);
 
   // Filtered income entries (exclude zeroed-out storned entries)
   const filteredIncome = useMemo(() => {
     return incomeEntries
-      .filter(e => e.accrual_date.startsWith(periodFilter) && (e.amount_due > 0 || e.amount_received > 0))
+      .filter(
+        e => e.accrual_date.startsWith(periodFilter) &&
+             (e.amount_due > 0 || e.amount_received > 0) &&
+             (!matchingStudentIds || matchingStudentIds.has(e.student_id))
+      )
       .sort((a, b) => b.number.localeCompare(a.number));
-  }, [incomeEntries, periodFilter]);
+  }, [incomeEntries, periodFilter, matchingStudentIds]);
 
-  // Export CSV (Polish Excel standard: UTF-8 with BOM and ';' separator)
+  // Refunds ('zwrot') and PIT cashflow summary for the selected period (Issue #5)
+  const periodRefunds = useMemo(() => {
+    return payments
+      .filter(
+        p => p.payment_type === 'zwrot' &&
+             p.received_date.startsWith(periodFilter) &&
+             (!matchingStudentIds || matchingStudentIds.has(p.student_id))
+      )
+      .sort((a, b) => b.received_date.localeCompare(a.received_date));
+  }, [payments, periodFilter, matchingStudentIds]);
+
+  const registerSummary = useMemo(() => {
+    const periodCashPayments = payments.filter(
+      p => p.received_date.startsWith(periodFilter) &&
+           (!matchingStudentIds || matchingStudentIds.has(p.student_id))
+    );
+    const dueTotal = filteredIncome.reduce((sum, e) => sum + e.amount_due, 0);
+    const refundsTotal = periodRefunds.reduce((sum, p) => sum + p.amount, 0);
+    const grossCashReceived = periodCashPayments
+      .filter(p => p.payment_type !== 'zwrot')
+      .reduce((sum, p) => p.payment_type === 'wplata' ? sum + p.amount : sum - p.amount, 0);
+    const netCashPit = grossCashReceived - refundsTotal;
+    return { dueTotal, grossCashReceived, refundsTotal, netCashPit };
+  }, [payments, periodFilter, matchingStudentIds, filteredIncome, periodRefunds]);
+
+  // Export CSV (Polish Excel standard: UTF-8 with BOM and ';' separator, includes refund rows)
   const exportCsv = () => {
     const headers = [
       'Numer',
@@ -149,7 +218,7 @@ export const FinanceView: React.FC = () => {
       'Status'
     ];
 
-    const rows = filteredIncome.map(entry => {
+    const incomeRows = filteredIncome.map(entry => {
       const student = students.find(s => s.id === entry.student_id);
       const studentName = student ? `"${student.first_name} ${student.last_name}"` : '""';
       return [
@@ -166,7 +235,24 @@ export const FinanceView: React.FC = () => {
       ].join(';');
     });
 
-    const csvContent = '\uFEFF' + [headers.join(';'), ...rows].join('\r\n');
+    const refundRows = periodRefunds.map((refund, idx) => {
+      const student = students.find(s => s.id === refund.student_id);
+      const studentName = student ? `"${student.first_name} ${student.last_name}"` : '""';
+      return [
+        `ZWROT-${idx + 1}`,
+        refund.received_date,
+        refund.received_date,
+        refund.received_date,
+        studentName,
+        `"Zwrot nadpłaty: ${(refund.description || '').replace(/"/g, '""')}"`,
+        '0,00',
+        `-${(refund.amount / 100).toFixed(2).replace('.', ',')}`,
+        refund.method,
+        'zwrot'
+      ].join(';');
+    });
+
+    const csvContent = '\uFEFF' + [headers.join(';'), ...incomeRows, ...refundRows].join('\r\n');
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -176,10 +262,23 @@ export const FinanceView: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
+  const handleCancelPayment = async (paymentId: string, amountGrosze: number) => {
+    const reason = prompt(
+      `Czy na pewno chcesz anulować (wystornować) wpłatę ${Money.format(amountGrosze)}?\n\nPodaj powód (np. błędna kwota / pomyłka / duplikat):`,
+      'Błędna wpłata'
+    );
+    if (reason === null) return;
+    try {
+      await cancelPayment(paymentId, reason);
+    } catch (err: any) {
+      alert(err?.message || 'Nie udało się anulować wpłaty.');
+    }
+  };
+
   return (
     <div style={{ padding: '16px 16px 8px 16px', maxWidth: 640, margin: '0 auto' }}>
       {/* Header */}
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 14 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 12 }}>
         <div>
           <h1 style={{ fontSize: 24, fontWeight: 800 }}>Finanse</h1>
           <span style={{ fontSize: 13, color: 'var(--ios-text-secondary)' }}>
@@ -202,6 +301,40 @@ export const FinanceView: React.FC = () => {
             <IconDownload size={14} /> CSV
           </button>
         </div>
+      </div>
+
+      {/* Global Student Search across ALL Finance tabs (Issue #8) */}
+      <div style={{ position: 'relative', marginBottom: 12, display: 'flex', alignItems: 'center' }}>
+        <span style={{ position: 'absolute', left: 10, color: 'var(--ios-text-secondary)', pointerEvents: 'none', display: 'flex' }}>
+          <IconSearch size={15} />
+        </span>
+        <input
+          type="text"
+          className="ios-input"
+          placeholder="Filtruj po uczniu, rodzicu lub telefonie..."
+          style={{ paddingLeft: 32, paddingRight: studentSearch ? 34 : 10, minHeight: 36, fontSize: 14 }}
+          value={studentSearch}
+          onChange={e => setStudentSearch(e.target.value)}
+        />
+        {studentSearch && (
+          <button
+            type="button"
+            aria-label="Wyczyść filtr ucznia"
+            onClick={() => setStudentSearch('')}
+            style={{
+              position: 'absolute',
+              right: 8,
+              border: 'none',
+              background: 'none',
+              color: 'var(--ios-text-secondary)',
+              cursor: 'pointer',
+              display: 'flex',
+              padding: 4
+            }}
+          >
+            <IconX size={15} />
+          </button>
+        )}
       </div>
 
       {/* Sub-tabs: Należności / Wpłaty / Ewidencja */}
@@ -257,9 +390,13 @@ export const FinanceView: React.FC = () => {
           {chargesFilter === 'open' ? (
             openDebtsByStudent.length === 0 ? (
               <div className="ios-card" style={{ textAlign: 'center', padding: '24px 16px' }}>
-                <div style={{ fontWeight: 600, color: 'var(--ios-green)' }}>Brak zaległości!</div>
+                <div style={{ fontWeight: 600, color: 'var(--ios-green)' }}>
+                  {studentSearch.trim() ? 'Brak zaległości dla podanego filtra' : 'Brak zaległości!'}
+                </div>
                 <div style={{ fontSize: 13, color: 'var(--ios-text-secondary)', marginTop: 4 }}>
-                  Wszyscy uczniowie mają uregulowane należności.
+                  {studentSearch.trim()
+                    ? 'Żaden z pasujących uczniów nie ma otwartych zaległości.'
+                    : 'Wszyscy uczniowie mają uregulowane należności.'}
                 </div>
               </div>
             ) : (
@@ -382,7 +519,9 @@ export const FinanceView: React.FC = () => {
             /* CREDITS / OVERPAYMENTS LIST */
             studentsWithCredit.length === 0 ? (
               <div className="ios-card" style={{ textAlign: 'center', padding: '24px 16px' }}>
-                <div style={{ fontWeight: 600, marginBottom: 4 }}>Brak aktywnych nadpłat</div>
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                  {studentSearch.trim() ? 'Brak nadpłat dla podanego filtra' : 'Brak aktywnych nadpłat'}
+                </div>
                 <div style={{ fontSize: 13, color: 'var(--ios-text-secondary)', marginBottom: 12 }}>
                   Gdy uczeń wpłaci pieniądze do przodu, jego saldo pojawi się tutaj i automatycznie pokryje przyszłe lekcje.
                 </div>
@@ -439,130 +578,192 @@ export const FinanceView: React.FC = () => {
             )
           ) : (
             /* ALL CHARGES LIST */
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {visibleCharges
-                .slice()
-                .sort((a, b) => b.accrual_date.localeCompare(a.accrual_date) || b.created_at.localeCompare(a.created_at))
-                .map(c => {
-                  const student = students.find(s => s.id === c.student_id);
-                  const isStorned = charges.some(sc => sc.reverses_charge_id === c.id);
-                  const allocated = paymentAllocations
-                    .filter(a => a.charge_id === c.id && payments.some(p => p.id === a.payment_id))
-                    .reduce((sum, a) => sum + a.amount, 0);
-                  const isFullyPaid = !isStorned && allocated >= c.amount;
+            visibleCharges.length === 0 ? (
+              <div className="ios-card" style={{ textAlign: 'center', padding: '24px 16px' }}>
+                <div style={{ fontWeight: 600 }}>Brak należności</div>
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {visibleCharges
+                  .slice()
+                  .sort((a, b) => b.accrual_date.localeCompare(a.accrual_date) || b.created_at.localeCompare(a.created_at))
+                  .map(c => {
+                    const student = students.find(s => s.id === c.student_id);
+                    const isStorned = charges.some(sc => sc.reverses_charge_id === c.id);
+                    const allocated = paymentAllocations
+                      .filter(a => a.charge_id === c.id && payments.some(p => p.id === a.payment_id && p.payment_type === 'wplata' && !reversedPaymentIds.has(p.id)))
+                      .reduce((sum, a) => sum + a.amount, 0);
+                    const isFullyPaid = !isStorned && allocated >= c.amount;
 
-                  return (
-                    <div key={c.id} className="ios-card" style={{ marginBottom: 0, padding: 12, opacity: isStorned ? 0.65 : 1 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                            <span style={{ fontWeight: 700, fontSize: 15 }}>
-                              {student ? `${student.first_name} ${student.last_name}` : 'Uczeń'}
-                            </span>
-                            {isStorned ? (
-                              <span className="ios-badge" style={{ fontSize: 10, backgroundColor: 'rgba(142,142,147,0.18)', color: 'var(--ios-text-secondary)' }}>
-                                Anulowane (Storno)
+                    return (
+                      <div key={c.id} className="ios-card" style={{ marginBottom: 0, padding: 12, opacity: isStorned ? 0.65 : 1 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <span style={{ fontWeight: 700, fontSize: 15 }}>
+                                {student ? `${student.first_name} ${student.last_name}` : 'Uczeń'}
                               </span>
-                            ) : isFullyPaid ? (
-                              <span className="ios-badge ios-badge-green" style={{ fontSize: 10 }}>Opłacona</span>
-                            ) : (
-                              <span className="ios-badge ios-badge-amber" style={{ fontSize: 10 }}>Do zapłaty</span>
+                              {isStorned ? (
+                                <span className="ios-badge" style={{ fontSize: 10, backgroundColor: 'rgba(142,142,147,0.18)', color: 'var(--ios-text-secondary)' }}>
+                                  Anulowane (Storno)
+                                </span>
+                              ) : isFullyPaid ? (
+                                <span className="ios-badge ios-badge-green" style={{ fontSize: 10 }}>Opłacona</span>
+                              ) : (
+                                <span className="ios-badge ios-badge-amber" style={{ fontSize: 10 }}>Do zapłaty</span>
+                              )}
+                            </div>
+                            <div style={{ fontSize: 12, color: 'var(--ios-text-secondary)', marginTop: 2 }}>
+                              {c.accrual_date} • {c.description || 'Lekcja'}
+                            </div>
+                          </div>
+
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                            <div style={{ textAlign: 'right' }}>
+                              <div style={{ fontSize: 16, fontWeight: 700, textDecoration: isStorned ? 'line-through' : 'none' }}>
+                                {Money.format(c.amount)}
+                              </div>
+                              <div style={{ fontSize: 11, color: 'var(--ios-text-secondary)' }}>
+                                {isStorned ? 'Anulowano' : isFullyPaid ? 'Rozliczona' : `Pozostało: ${Money.format(c.amount - allocated)}`}
+                              </div>
+                            </div>
+
+                            {!isStorned && (
+                              <button
+                                onClick={async () => {
+                                  if (confirm(`Czy na pewno chcesz anulować (wystornować) to naliczenie (${Money.format(c.amount)})?`)) {
+                                    try {
+                                      await deleteCharge(c.id);
+                                    } catch (err: any) {
+                                      alert(err?.message || 'Nie udało się wystornować naliczenia.');
+                                    }
+                                  }
+                                }}
+                                title="Anuluj (stornuj) naliczenie"
+                                style={{
+                                  border: 'none',
+                                  background: 'rgba(255,59,48,0.1)',
+                                  color: 'var(--ios-red)',
+                                  borderRadius: 8,
+                                  width: 32,
+                                  height: 32,
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  cursor: 'pointer'
+                                }}
+                              >
+                                <IconX size={16} />
+                              </button>
                             )}
                           </div>
-                          <div style={{ fontSize: 12, color: 'var(--ios-text-secondary)', marginTop: 2 }}>
-                            {c.accrual_date} • {c.description || 'Lekcja'}
-                          </div>
-                        </div>
-
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                          <div style={{ textAlign: 'right' }}>
-                            <div style={{ fontSize: 16, fontWeight: 700, textDecoration: isStorned ? 'line-through' : 'none' }}>
-                              {Money.format(c.amount)}
-                            </div>
-                            <div style={{ fontSize: 11, color: 'var(--ios-text-secondary)' }}>
-                              {isStorned ? 'Anulowano' : isFullyPaid ? 'Rozliczona' : `Pozostało: ${Money.format(c.amount - allocated)}`}
-                            </div>
-                          </div>
-
-                          {!isStorned && (
-                            <button
-                              onClick={() => {
-                                if (confirm(`Czy na pewno chcesz anulować (wystornować) to naliczenie (${Money.format(c.amount)})?`)) {
-                                  deleteCharge(c.id);
-                                }
-                              }}
-                              title="Anuluj (stornuj) naliczenie"
-                              style={{
-                                border: 'none',
-                                background: 'rgba(255,59,48,0.1)',
-                                color: 'var(--ios-red)',
-                                borderRadius: 8,
-                                width: 32,
-                                height: 32,
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                cursor: 'pointer'
-                              }}
-                            >
-                              <IconX size={16} />
-                            </button>
-                          )}
                         </div>
                       </div>
-                    </div>
-                  );
-                })}
-            </div>
+                    );
+                  })}
+              </div>
+            )
           )}
         </div>
       )}
 
       {/* TAB 2: Wpłaty */}
       {activeSubTab === 'payments' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {payments
-            .slice()
-            .sort((a, b) => b.received_date.localeCompare(a.received_date) || b.created_at.localeCompare(a.created_at))
-            .map(p => {
+        filteredPayments.length === 0 ? (
+          <div className="ios-card" style={{ textAlign: 'center', padding: '24px 16px' }}>
+            <div style={{ fontWeight: 600 }}>Brak wpłat</div>
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {filteredPayments.map(p => {
               const student = students.find(s => s.id === p.student_id);
               const isRefund = p.payment_type === 'zwrot';
+              const isStorno = p.payment_type === 'storno';
+              const isReversed = reversedPaymentIds.has(p.id);
+              const isNegativeFlow = isRefund || isStorno;
+
               return (
-                <div key={p.id} className="ios-card" style={{ marginBottom: 0 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <div
+                  key={p.id}
+                  className="ios-card"
+                  style={{ marginBottom: 0, opacity: isReversed || isStorno ? 0.72 : 1 }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         <span style={{ fontWeight: 700, fontSize: 15 }}>
                           {student ? `${student.first_name} ${student.last_name}` : 'Uczeń'}
                         </span>
-                        <span
-                          className={`ios-badge ${isRefund ? 'ios-badge-red' : 'ios-badge-green'}`}
-                          style={{ fontSize: 10 }}
-                        >
-                          {isRefund ? `ZWROT • ${p.method.toUpperCase()}` : p.method.toUpperCase()}
-                        </span>
+                        {isStorno ? (
+                          <span
+                            className="ios-badge"
+                            style={{ fontSize: 10, backgroundColor: 'rgba(142,142,147,0.2)', color: 'var(--ios-text-secondary)' }}
+                          >
+                            STORNO • {p.method.toUpperCase()}
+                          </span>
+                        ) : isRefund ? (
+                          <span className="ios-badge ios-badge-red" style={{ fontSize: 10 }}>
+                            ZWROT • {p.method.toUpperCase()}
+                          </span>
+                        ) : isReversed ? (
+                          <span
+                            className="ios-badge"
+                            style={{ fontSize: 10, backgroundColor: 'rgba(142,142,147,0.2)', color: 'var(--ios-text-secondary)' }}
+                          >
+                            ANULOWANA • {p.method.toUpperCase()}
+                          </span>
+                        ) : (
+                          <span className="ios-badge ios-badge-green" style={{ fontSize: 10 }}>
+                            {p.method.toUpperCase()}
+                          </span>
+                        )}
                       </div>
-                      <div style={{ fontSize: 13, color: 'var(--ios-text-secondary)', marginTop: 2 }}>
+                      <div style={{ fontSize: 13, color: 'var(--ios-text-secondary)', marginTop: 2, wordBreak: 'break-word' }}>
                         {p.received_date} • {p.description}
                       </div>
                     </div>
-                    <div
-                      style={{
-                        fontSize: 17,
-                        fontWeight: 800,
-                        color: isRefund ? 'var(--ios-red)' : 'var(--ios-green)'
-                      }}
-                    >
-                      {isRefund ? '-' : '+'}{Money.format(p.amount)}
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                      <div
+                        style={{
+                          fontSize: 16,
+                          fontWeight: 800,
+                          textDecoration: isReversed ? 'line-through' : 'none',
+                          color: isNegativeFlow ? 'var(--ios-red)' : isReversed ? 'var(--ios-text-secondary)' : 'var(--ios-green)'
+                        }}
+                      >
+                        {isNegativeFlow ? '-' : '+'}{Money.format(p.amount)}
+                      </div>
+
+                      {p.payment_type === 'wplata' && !isReversed && (
+                        <button
+                          type="button"
+                          onClick={() => handleCancelPayment(p.id, p.amount)}
+                          title="Anuluj błędną wpłatę (storno)"
+                          style={{
+                            border: 'none',
+                            background: 'rgba(255,59,48,0.1)',
+                            color: 'var(--ios-red)',
+                            borderRadius: 8,
+                            padding: '5px 8px',
+                            fontSize: 11,
+                            fontWeight: 600,
+                            cursor: 'pointer'
+                          }}
+                        >
+                          Anuluj
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
               );
             })}
-        </div>
+          </div>
+        )
       )}
 
-      {/* TAB 3: Ewidencja Przychodów (Official tax table RRRR/NNN) */}
+      {/* TAB 3: Ewidencja Przychodów (Official tax table RRRR/NNN + PIT cashflow & refunds) */}
       {activeSubTab === 'register' && (
         <div>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
@@ -574,6 +775,39 @@ export const FinanceView: React.FC = () => {
               value={periodFilter}
               onChange={e => setPeriodFilter(e.target.value)}
             />
+          </div>
+
+          <div
+            className="ios-card"
+            style={{
+              marginBottom: 12,
+              padding: 12,
+              display: 'grid',
+              gridTemplateColumns: '1fr 1fr',
+              gap: 8,
+              fontSize: 12
+            }}
+          >
+            <div>
+              <div style={{ color: 'var(--ios-text-secondary)' }}>Należne (limit):</div>
+              <strong style={{ fontSize: 14 }}>{Money.format(registerSummary.dueTotal)}</strong>
+            </div>
+            <div>
+              <div style={{ color: 'var(--ios-text-secondary)' }}>Otrzymane netto (PIT):</div>
+              <strong style={{ fontSize: 14, color: 'var(--ios-green)' }}>
+                {Money.format(registerSummary.netCashPit)}
+              </strong>
+            </div>
+            <div>
+              <div style={{ color: 'var(--ios-text-secondary)' }}>Wpłaty w okresie:</div>
+              <strong>{Money.format(registerSummary.grossCashReceived)}</strong>
+            </div>
+            <div>
+              <div style={{ color: 'var(--ios-text-secondary)' }}>Zwroty nadpłat:</div>
+              <strong style={{ color: registerSummary.refundsTotal > 0 ? 'var(--ios-red)' : 'inherit' }}>
+                {registerSummary.refundsTotal > 0 ? `-${Money.format(registerSummary.refundsTotal)}` : Money.format(0)}
+              </strong>
+            </div>
           </div>
 
           <div className="ios-card" style={{ padding: 0, overflowX: 'auto', marginBottom: 12 }}>
@@ -606,20 +840,50 @@ export const FinanceView: React.FC = () => {
                     </tr>
                   );
                 })}
+                {periodRefunds.map((refund, idx) => {
+                  const student = students.find(s => s.id === refund.student_id);
+                  return (
+                    <tr
+                      key={refund.id}
+                      style={{
+                        borderBottom: '1px solid var(--ios-separator)',
+                        backgroundColor: 'rgba(255,59,48,0.04)'
+                      }}
+                    >
+                      <td style={{ padding: '8px 10px', fontWeight: 600, color: 'var(--ios-red)' }}>ZWROT-{idx + 1}</td>
+                      <td style={{ padding: '8px 10px', color: 'var(--ios-text-secondary)' }}>{refund.received_date}</td>
+                      <td style={{ padding: '8px 10px' }}>
+                        {student ? `${student.first_name} ${student.last_name}` : 'Uczeń'}
+                      </td>
+                      <td style={{ padding: '8px 10px', textAlign: 'right' }}>0,00 zł</td>
+                      <td style={{ padding: '8px 10px', textAlign: 'right', fontWeight: 700, color: 'var(--ios-red)' }}>
+                        -{Money.format(refund.amount)}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
 
-          <div style={{ fontSize: 12, color: 'var(--ios-text-secondary)', lineHeight: 1.4 }}>
-            ℹ️ Ewidencja numerowana jest ściśle rosnąco (RRRR/NNN) bez luk. Anulowanie wpisu następuje poprzez storno, nie usuwanie.
+          <div style={{ fontSize: 12, color: 'var(--ios-text-secondary)', lineHeight: 1.45 }}>
+            ℹ️ Ewidencja usług numerowana jest rosnąco (RRRR/NNN) bez luk; przychód z lekcji powstaje w dniu wykonania/zaliczenia lekcji.
+            Zwroty nadpłat pomniejszają sumę otrzymanych środków (PIT) w raportach i w eksporcie CSV (wiersze ZWROT).
+            W razie wpłat z góry z innego kwartału lub zwrotów warto potwierdzić rozliczenie z księgowym.
           </div>
         </div>
       )}
 
       {/* Payment / Prepayment / Refund Modal (B2 + Portfel ucznia) */}
-      {showPayModal && payModalStudent && (() => {
-        const availableCredit = studentCreditMap.get(payModalStudent.id) || 0;
-        const rate = payModalStudent.default_rate || 7000;
+      {showPayModal && (() => {
+        const availableCredit = payModalStudent ? (studentCreditMap.get(payModalStudent.id) || 0) : 0;
+        const rate = payModalStudent?.default_rate || 7000;
+        const hasAmountFormatError = Boolean(payModalAmountStr.trim() && !parsedPayModalAmount.ok);
+        const canSubmit = Boolean(
+          payModalStudent &&
+          parsedPayModalAmount.ok &&
+          parsedPayModalAmount.grosze > 0
+        );
 
         return (
           <div className="ios-modal-overlay" onClick={() => setShowPayModal(false)}>
@@ -638,33 +902,34 @@ export const FinanceView: React.FC = () => {
                 </button>
               </div>
 
-              {/* Student selector */}
+              {/* Searchable Student Combobox (NO auto-selection when empty!) */}
               <div style={{ marginBottom: 12 }}>
                 <label style={{ fontSize: 12, fontWeight: 600, display: 'block', marginBottom: 4 }}>
                   Uczeń:
                 </label>
-                <select
-                  className="ios-input"
+                <StudentCombobox
+                  students={students}
+                  guardians={guardians}
                   value={payModalStudentId}
-                  onChange={e => {
-                    const nextId = e.target.value;
-                    const nextSt = students.find(s => s.id === nextId);
+                  studentCreditMap={studentCreditMap}
+                  placeholder="Wyszukaj ucznia, rodzica lub telefon..."
+                  onChange={nextId => {
                     setPayModalStudentId(nextId);
+                    const nextSt = students.find(s => s.id === nextId);
                     if (payModalType === 'zwrot') {
                       const nextCred = studentCreditMap.get(nextId) || 0;
-                      setPayModalAmountStr(Money.format(nextCred, false));
-                    } else if (nextSt) {
+                      setPayModalAmountStr(nextCred > 0 ? Money.format(nextCred, false) : '');
+                    } else if (nextSt && (!payModalAmountStr.trim() || payModalStudentId)) {
                       setPayModalAmountStr(Money.format(nextSt.default_rate, false));
                     }
                   }}
-                >
-                  {students.map(s => (
-                    <option key={s.id} value={s.id}>
-                      {s.first_name} {s.last_name} ({Money.format(s.default_rate)})
-                    </option>
-                  ))}
-                </select>
-                {availableCredit > 0 && (
+                />
+                {!payModalStudent && (
+                  <div style={{ fontSize: 11, color: 'var(--ios-amber)', marginTop: 4 }}>
+                    Wybierz ucznia z listy powyżej, aby przypisać wpłatę.
+                  </div>
+                )}
+                {payModalStudent && availableCredit > 0 && (
                   <div style={{ fontSize: 11, color: 'var(--ios-green)', fontWeight: 600, marginTop: 4 }}>
                     Obecna nadpłata ucznia: {Money.format(availableCredit)}
                   </div>
@@ -701,7 +966,7 @@ export const FinanceView: React.FC = () => {
               </div>
 
               {/* Date + Amount */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 10 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 6 }}>
                 <div>
                   <label style={{ fontSize: 12, fontWeight: 600, display: 'block', marginBottom: 4 }}>
                     Data (PIT):
@@ -719,8 +984,13 @@ export const FinanceView: React.FC = () => {
                   </label>
                   <input
                     type="text"
+                    inputMode="decimal"
                     className="ios-input"
-                    style={{ fontSize: 16, fontWeight: 700 }}
+                    style={{
+                      fontSize: 16,
+                      fontWeight: 700,
+                      borderColor: hasAmountFormatError ? 'var(--ios-red)' : undefined
+                    }}
                     value={payModalAmountStr}
                     onChange={e => setPayModalAmountStr(e.target.value)}
                     placeholder="np. 70 lub 280"
@@ -728,35 +998,43 @@ export const FinanceView: React.FC = () => {
                 </div>
               </div>
 
+              {hasAmountFormatError && (
+                <div style={{ fontSize: 12, color: 'var(--ios-red)', marginBottom: 10, fontWeight: 600 }}>
+                  {parsedPayModalAmount.error}
+                </div>
+              )}
+
               {/* Quick amount chips */}
-              <div style={{ display: 'flex', gap: 6, marginBottom: 14, flexWrap: 'wrap' }}>
-                {payModalType === 'wplata' ? (
-                  <>
-                    {[1, 2, 4].map(mult => (
+              {payModalStudent && (
+                <div style={{ display: 'flex', gap: 6, marginBottom: 14, flexWrap: 'wrap', marginTop: 4 }}>
+                  {payModalType === 'wplata' ? (
+                    <>
+                      {[1, 2, 4].map(mult => (
+                        <button
+                          key={mult}
+                          type="button"
+                          onClick={() => setPayModalAmountStr(Money.format(rate * mult, false))}
+                          className="ios-btn ios-btn-secondary"
+                          style={{ padding: '4px 10px', fontSize: 11, minHeight: 28 }}
+                        >
+                          {mult}× ({Money.format(rate * mult)})
+                        </button>
+                      ))}
+                    </>
+                  ) : (
+                    availableCredit > 0 && (
                       <button
-                        key={mult}
                         type="button"
-                        onClick={() => setPayModalAmountStr(Money.format(rate * mult, false))}
+                        onClick={() => setPayModalAmountStr(Money.format(availableCredit, false))}
                         className="ios-btn ios-btn-secondary"
                         style={{ padding: '4px 10px', fontSize: 11, minHeight: 28 }}
                       >
-                        {mult}× ({Money.format(rate * mult)})
+                        Cała nadpłata ({Money.format(availableCredit)})
                       </button>
-                    ))}
-                  </>
-                ) : (
-                  availableCredit > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setPayModalAmountStr(Money.format(availableCredit, false))}
-                      className="ios-btn ios-btn-secondary"
-                      style={{ padding: '4px 10px', fontSize: 11, minHeight: 28 }}
-                    >
-                      Cała nadpłata ({Money.format(availableCredit)})
-                    </button>
-                  )
-                )}
-              </div>
+                    )
+                  )}
+                </div>
+              )}
 
               {/* Payment Method Selector */}
               <div style={{ marginBottom: 12 }}>
@@ -852,20 +1130,27 @@ export const FinanceView: React.FC = () => {
                     padding: 10,
                     marginBottom: 14,
                     fontSize: 12,
-                    color: 'var(--ios-red)'
+                    color: 'var(--ios-red)',
+                    lineHeight: 1.4
                   }}
                 >
-                  Zwrot zmniejszy nadpłatę ucznia (dostępne: {Money.format(availableCredit)}) oraz pomniejszy przychód otrzymany (PIT) pod datą {payModalDate}.
+                  Zwrot zmniejszy nadpłatę ucznia (dostępne: {Money.format(availableCredit)}) oraz pomniejszy sumę otrzymanych wpłat (PIT) w raportach i w pliku CSV pod datą {payModalDate}.
+                  W razie zwrotu środków z innego kwartału warto uzgodnić ujęcie z księgowym.
                 </div>
               )}
 
               <button
+                disabled={!canSubmit}
                 onClick={async () => {
-                  const amountGrosze = Money.parse(payModalAmountStr);
-                  if (amountGrosze <= 0) {
-                    alert('Podaj prawidłową kwotę.');
+                  if (!payModalStudent) {
+                    alert('Wybierz ucznia.');
                     return;
                   }
+                  if (!parsedPayModalAmount.ok || parsedPayModalAmount.grosze <= 0) {
+                    alert(parsedPayModalAmount.error || 'Podaj prawidłową kwotę.');
+                    return;
+                  }
+                  const amountGrosze = parsedPayModalAmount.grosze;
                   if (payModalType === 'zwrot' && amountGrosze > availableCredit) {
                     alert(`Kwota zwrotu przekracza dostępną nadpłatę (${Money.format(availableCredit)}).`);
                     return;
@@ -881,11 +1166,11 @@ export const FinanceView: React.FC = () => {
                   setShowPayModal(false);
                 }}
                 className={`ios-btn ${payModalType === 'zwrot' ? 'ios-btn-danger' : 'ios-btn-primary'}`}
-                style={{ width: '100%', fontSize: 15, fontWeight: 700, padding: 14 }}
+                style={{ width: '100%', fontSize: 15, fontWeight: 700, padding: 14, opacity: canSubmit ? 1 : 0.55 }}
               >
                 {payModalType === 'zwrot'
-                  ? `Zatwierdź zwrot (-${Money.format(Money.parse(payModalAmountStr || '0'))})`
-                  : `Zatwierdź wpłatę (${Money.format(Money.parse(payModalAmountStr || '0'))})`}
+                  ? `Zatwierdź zwrot (${parsedPayModalAmount.ok && parsedPayModalAmount.grosze > 0 ? `-${Money.format(parsedPayModalAmount.grosze)}` : '—'})`
+                  : `Zatwierdź wpłatę (${parsedPayModalAmount.ok && parsedPayModalAmount.grosze > 0 ? Money.format(parsedPayModalAmount.grosze) : '—'})`}
               </button>
             </div>
           </div>
